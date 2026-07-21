@@ -1,0 +1,128 @@
+# -*- coding: utf-8 -*-
+"""
+PDF 画像：逐页采集 PDF 文字层 / 图片 / 尺寸等基础画像，并据此分类整份文档。
+
+被 parse_standard 调用，用于：
+  - 区分 born_digital / scanned / hybrid，决定是否启用扫描专项兜底（高 DPI 等）。
+  - 在 intermediate.json 的 parse_profile / pages[] 中保留每页证据。
+
+设计为纯函数 + 无副作用，便于单测：profile_page 只读 PyMuPDF page 对象。
+"""
+from __future__ import annotations
+
+
+def profile_page(page, page_no: int) -> dict:
+    """采集单页画像。page 为 fitz.Page 对象。
+
+    返回：
+      {
+        "page": 3,
+        "pdf_text_length": 1234,    # 文字层字符数（去空白）
+        "image_count": 1,            # 该页内嵌图片数
+        "page_width": 595.0,         # PDF 点宽度
+        "page_height": 842.0,        # PDF 点高度
+        "is_full_page_image": True,  # 唯一大图≈整页 → 典型扫描页
+      }
+    """
+    # 文字层（born_digital 有真实文字层；扫描件通常为空或为乱码 CID）
+    try:
+        txt = page.get_text("text") or ""
+    except Exception:
+        txt = ""
+    pdf_text_length = len("".join(txt.split()))
+
+    # 图片
+    try:
+        images = page.get_images(full=True) or []
+    except Exception:
+        images = []
+    image_count = len(images)
+
+    # 页面尺寸（PDF 点，1pt=1/72 inch）
+    try:
+        rect = page.rect
+        page_width = float(rect.width)
+        page_height = float(rect.height)
+    except Exception:
+        page_width = page_height = 0.0
+
+    is_full_page_image = _is_full_page_image(page, image_count, page_width, page_height)
+
+    return {
+        "page": page_no,
+        "pdf_text_length": pdf_text_length,
+        "image_count": image_count,
+        "page_width": round(page_width, 1),
+        "page_height": round(page_height, 1),
+        "is_full_page_image": is_full_page_image,
+    }
+
+
+def _is_full_page_image(page, image_count: int, page_width: float, page_height: float) -> bool:
+    """是否为整页图片（扫描页强信号）。
+
+    判据：恰好有少量图片，且其中至少一张的显示区域覆盖整页 ≥85%。
+    born_digital 页通常文字层丰富、图片小且局部；扫描页通常文字层为空、一张大图铺满。
+    """
+    if image_count == 0 or page_width <= 0 or page_height <= 0:
+        return False
+    page_area = page_width * page_height
+    try:
+        # get_image_rects / get_image_bbox 给出图片在页面上的实际显示矩形
+        rects = []
+        for info in page.get_images(full=True):
+            xref = info[0]
+            try:
+                brs = page.get_image_rects(xref) or []
+            except Exception:
+                brs = []
+            for r in brs:
+                try:
+                    rects.append((float(r.width), float(r.height)))
+                except Exception:
+                    continue
+        if not rects:
+            return False
+        max_area = max(w * h for w, h in rects)
+        return (max_area / page_area) >= 0.85
+    except Exception:
+        return False
+
+
+def classify_pdf(page_profiles: list) -> str:
+    """根据逐页画像判定文档类型。
+
+    born_digital：多数页面有有效文字层且非整页图。
+    scanned：多数页面文字层为空且整页图。
+    hybrid：两类混合。
+    """
+    if not page_profiles:
+        return "born_digital"
+    n = len(page_profiles)
+    scanned_pages = sum(1 for p in page_profiles
+                        if p.get("pdf_text_length", 0) == 0 and p.get("is_full_page_image"))
+    digital_pages = sum(1 for p in page_profiles
+                        if p.get("pdf_text_length", 0) > 50 and not p.get("is_full_page_image"))
+    scan_ratio = scanned_pages / n
+    digital_ratio = digital_pages / n
+    if scan_ratio >= 0.6:
+        return "scanned"
+    if digital_ratio >= 0.6:
+        return "born_digital"
+    return "hybrid"
+
+
+def build_parse_profile(page_profiles: list, *, default_dpi: int = 180,
+                        fallback_dpi: int = 260, engine: str = "paddle",
+                        quality_gate_enabled: bool = True) -> dict:
+    """组装 intermediate.json 的 parse_profile 字段。"""
+    return {
+        "pdf_type": classify_pdf(page_profiles),
+        "default_dpi": default_dpi,
+        "fallback_dpi": fallback_dpi,
+        "engine": engine,
+        "quality_gate_enabled": quality_gate_enabled,
+        "page_count": len(page_profiles),
+        "scanned_page_count": sum(1 for p in page_profiles
+                                  if p.get("pdf_text_length", 0) == 0 and p.get("is_full_page_image")),
+    }

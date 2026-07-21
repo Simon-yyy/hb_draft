@@ -1,0 +1,13 @@
+# 企业标准多模态体检系统 - Python 依赖
+# 注意：paddlepaddle-gpu 需单独从官方源安装，见 安装说明.txt
+# 以下为其余依赖（paddleocr 会自动拉取 paddlex）
+
+paddleocr==3.7.0
+PyMuPDF==1.27.2
+Pillow>=10.0.0
+numpy>=1.24.0
+scipy>=1.10.0
+pdfplumber>=0.10.0
+openai>=1.0.0          # 视觉API兜底用（本地OCR不需要）
+python-docx>=1.0.0     # Word文件解析用
+openpyxl>=3.1.0

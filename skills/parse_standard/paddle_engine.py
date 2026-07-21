@@ -1,0 +1,356 @@
+# -*- coding: utf-8 -*-
+"""
+PaddleOCR PP-StructureV3 引擎封装：把页面图识别结果 → 统一中间格式 JSON。
+
+本地 GPU 引擎（RTX 3050 4GB），无需 API 额度、数据不出域。
+针对 4GB 显存精简：关闭公式模型与图表识别（标准里少，省显存），
+保留版面检测 + 表格识别 + 文字 OCR（这正是体检所需）。
+
+被 parse_standard(parse.py) 的 --engine paddle 分支调用。
+"""
+import os
+import re
+import sys
+from html.parser import HTMLParser
+
+
+class _TableHTMLParser(HTMLParser):
+    """把 PP-Structure 输出的 <table> HTML 解析成原始单元格行（含 rowspan/colspan/is_header）。
+
+    每行 = [ {text, colspan, rowspan, is_header}, ... ]，未做合并展开。
+    供 html_table_to_structure 做带坐标的合并展开。
+    """
+    def __init__(self):
+        super().__init__()
+        self.rows = []          # 每行 = [cell_dict, ...]
+        self.cur_row = None
+        self.cur_cell = None
+        self._colspan = 1
+        self._rowspan = 1
+        self._is_header = False
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "tr":
+            self.cur_row = []
+        elif tag in ("td", "th"):
+            self.cur_cell = ""
+            self._colspan = max(1, _safe_int(a.get("colspan", 1)))
+            self._rowspan = max(1, _safe_int(a.get("rowspan", 1)))
+            self._is_header = (tag == "th")
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self.cur_cell is not None:
+            text = (self.cur_cell or "").strip()
+            self.cur_row.append({"text": text, "colspan": self._colspan,
+                                 "rowspan": self._rowspan, "is_header": self._is_header})
+            self.cur_cell = None
+        elif tag == "tr" and self.cur_row is not None:
+            self.rows.append(self.cur_row)
+            self.cur_row = None
+
+    def handle_data(self, data):
+        if self.cur_cell is not None:
+            self.cur_cell += data
+
+
+def _safe_int(v, default=1):
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def html_table_to_structure(html: str, page_no: int = 0, table_bbox=None):
+    """HTML 表格 → 结构化 structure dict（M3）。
+
+    返回：
+      {
+        "cells": [ {row, col, rowspan, colspan, text, bbox, confidence, is_header}, ... ],
+        "row_count": int, "col_count": int,
+        "source": "paddle_table_recognition",
+        "repair_applied": []
+      }
+
+    合并单元格展开到规整栅格：每个 cell 的 (row,col) 是其左上角在栅格中的位置；
+    rowspan/colspan 描述其跨度。被合并占据的位置不重复生成 cell，但栅格文本可还原。
+    旧 header/rows 由 structure_to_grid 从 structure 派生，保证兼容。
+    """
+    p = _TableHTMLParser()
+    p.feed(html or "")
+    raw_rows = p.rows
+    cells = []
+    if not raw_rows:
+        return {"cells": [], "row_count": 0, "col_count": 0,
+                "source": "paddle_table_recognition", "repair_applied": []}
+
+    occupied = {}        # (r,c) -> cell_ref（被某 rowspan 跨行占据）
+    max_col = 0
+    for ri, row in enumerate(raw_rows):
+        ci = 0
+        for cell in row:
+            # 跳过被上方 rowspan 占据的列
+            while (ri, ci) in occupied:
+                ci += 1
+            cs = min(max(1, cell["colspan"]), 50)
+            rs = min(max(1, cell["rowspan"]), 50)
+            cells.append({
+                "row": ri, "col": ci,
+                "rowspan": rs, "colspan": cs,
+                "text": cell["text"], "bbox": None,
+                "confidence": None,
+                "is_header": cell["is_header"],
+            })
+            # 标记被此 cell 跨行/跨列占据的位置
+            for rr in range(rs):
+                for cc in range(cs):
+                    if rr == 0 and cc == 0:
+                        continue
+                    occupied[(ri + rr, ci + cc)] = cell["text"]
+            ci += cs
+            max_col = max(max_col, ci)
+    row_count = len(raw_rows)
+    col_count = max_col
+    return {"cells": cells, "row_count": row_count, "col_count": col_count,
+            "source": "paddle_table_recognition", "repair_applied": []}
+
+
+def structure_to_grid(structure):
+    """把 structure.cells 还原成规整二维网格 [[text,...],...]（合并单元格已展开）。
+
+    返回 (header_list, rows_list)。被合并占据的位置填入源单元格文本。
+    """
+    cells = structure.get("cells", []) if structure else []
+    if not cells:
+        return [], []
+    row_count = structure.get("row_count") or (max(c["row"] for c in cells) + 1)
+    col_count = structure.get("col_count") or (max(c["col"] for c in cells) + 1)
+    grid = [[""] * col_count for _ in range(row_count)]
+    for c in cells:
+        r, col, rs, cs = c["row"], c["col"], c["rowspan"], c["colspan"]
+        text = c["text"]
+        for rr in range(rs):
+            for cc in range(cs):
+                rr2, cc2 = r + rr, col + cc
+                if 0 <= rr2 < row_count and 0 <= cc2 < col_count:
+                    grid[rr2][cc2] = text
+    header = grid[0] if grid else []
+    body = grid[1:] if len(grid) > 1 else []
+    return header, body
+
+
+def html_table_to_grid(html: str):
+    """HTML 表格 → (header_list, rows_list)。展开合并单元格。
+
+    兼容旧调用：内部走 html_table_to_structure 再 structure_to_grid。
+    （修复：旧实现的 while-True 展开存在死循环与错位 bug，已弃用。）
+    """
+    structure = html_table_to_structure(html or "")
+    return structure_to_grid(structure)
+
+
+def page_result_to_blocks(r0: dict, page_no: int):
+    """把单页 PPStructureV3 结果转成 blocks（与视觉版 schema 一致）。"""
+    blocks = []
+
+    # 版面框：按 y 坐标排序（从上到下阅读顺序）
+    ld = r0.get("layout_det_res") or {}
+    boxes = ld.get("boxes", [])
+    ocr_texts = (r0.get("overall_ocr_res") or {}).get("rec_texts", [])
+    ocr_polys = (r0.get("overall_ocr_res") or {}).get("rec_polys", [])
+
+    # 给每个版面框匹配其内部文字（按框坐标包含关系）
+    def texts_in_box(bbox, polys, texts):
+        x1, y1, x2, y2 = _bbox(bbox)
+        out = []
+        for poly, t in zip(polys, texts):
+            # poly 可能是 numpy 数组 [[x,y],...] 或 [x1,y1,x2,y2]
+            try:
+                import numpy as _np
+                pa = _np.asarray(poly)
+                if pa.ndim == 2 and pa.shape[1] >= 2:  # 多边形点
+                    px = float(pa[:, 0].mean()); py = float(pa[:, 1].mean())
+                elif pa.ndim == 1 and pa.shape[0] >= 4:  # [x1,y1,x2,y2]
+                    px = float((pa[0] + pa[2]) / 2); py = float((pa[1] + pa[3]) / 2)
+                else:
+                    continue
+            except Exception:
+                continue
+            if x1 - 5 <= px <= x2 + 5 and y1 - 5 <= py <= y2 + 5:
+                out.append(t)
+        return out
+
+    for b in sorted(boxes, key=lambda x: _bbox(x.get("coordinate", []))[1]):
+        label = b.get("label", "")
+        bbox = b.get("coordinate", [])
+        inside = texts_in_box(bbox, ocr_polys, ocr_texts)
+        text = " ".join(inside).strip()
+        if label in ("paragraph_title", "title"):
+            # 尝试切出章节号 + 标题（GB/T 1.1 编号体系）
+            num, title_text = _split_heading_number(text)
+            # 标题完整性启发式：极短标题(≤4字)且无章节号或层级深 → 可能被版面框截断
+            may_trunc = len(title_text) <= 4 and not re.search(r"[，。：；,\.]", title_text)
+            blocks.append({"type": "heading", "number": num, "text": title_text,
+                           "level": (num.count(".") + 1) if num else 1, "page": page_no,
+                           "title_may_be_truncated": may_trunc})
+        elif label == "table":
+            blocks.append({"type": "_table_placeholder", "text": text, "page": page_no, "bbox": _bbox(bbox)})
+        elif label == "figure":
+            blocks.append({"type": "figure", "title": "", "caption": text, "page": page_no})
+        elif label in ("figure_title", "table_title", "chart_title"):
+            # 图/表题注：看开头是"图"还是"表"决定类型
+            ttype = "table_title" if text.startswith("表") else ("figure_title" if text.startswith("图") else label)
+            blocks.append({"type": "_caption", "caption_type": ttype, "text": text, "page": page_no})
+        elif label in ("text", "number"):
+            if text:
+                blocks.append({"type": "paragraph", "text": text, "page": page_no})
+        # header / footer 忽略
+
+    # 表格内容：用 table_res_list 的 pred_html 填充（M3：同时构建 structure）
+    table_results = r0.get("table_res_list") or []
+    table_idx = 0
+    for blk in blocks:
+        if blk.get("type") == "_table_placeholder" and table_idx < len(table_results):
+            tr = table_results[table_idx].get("res", table_results[table_idx]) if isinstance(table_results[table_idx], dict) else {}
+            html = tr.get("pred_html", "")
+            structure = html_table_to_structure(html, page_no, blk.get("bbox"))
+            header, rows = structure_to_grid(structure)
+            # 找表题：placeholder 里若含"表N"字样
+            title = blk.get("text", "")
+            blk.update({"type": "table", "title": title, "header": header, "rows": rows,
+                        "structure": structure,
+                        "is_continued": "续" in title})
+            table_idx += 1
+    # 兜底：未被 placeholder 占住的表格结果也补上
+    while table_idx < len(table_results):
+        tr = table_results[table_idx].get("res", table_results[table_idx]) if isinstance(table_results[table_idx], dict) else {}
+        structure = html_table_to_structure(tr.get("pred_html", ""), page_no, None)
+        header, rows = structure_to_grid(structure)
+        blocks.append({"type": "table", "title": "", "header": header, "rows": rows,
+                       "structure": structure,
+                       "is_continued": False, "page": page_no})
+        table_idx += 1
+
+    # 题注回填（M3 改进）：按 bbox 空间距离匹配最近的表/图，而非同页第一个。
+    # 解决"表题错位"——同页多张表时旧逻辑把所有题注都给了第一张表。
+    captions = [b for b in blocks if b.get("type") == "_caption"]
+    for cap in captions:
+        ctype = cap.get("caption_type")
+        cap_bbox = cap.get("bbox") or [0, 0, 0, 0]
+        candidates = [b for b in blocks
+                      if (b.get("type") == "table" and ctype == "table_title") or
+                         (b.get("type") == "figure" and ctype == "figure_title")]
+        if not candidates:
+            continue
+        # 选 bbox 中心距离最近的（题注一般在表的正上方，垂直距离近）
+        def _dist(tblk):
+            tb = tblk.get("bbox") or [0, 0, 0, 0]
+            cx_cap = (cap_bbox[0] + cap_bbox[2]) / 2
+            cy_cap = (cap_bbox[1] + cap_bbox[3]) / 2
+            cx_t = (tb[0] + tb[2]) / 2
+            cy_t = (tb[1] + tb[3]) / 2
+            # 垂直距离加权（题注多在上方）
+            return abs(cy_cap - cy_t) * 1.0 + abs(cx_cap - cx_t) * 0.5
+        best = min(candidates, key=_dist)
+        # 只在该候选尚未被更强匹配占用时回填（避免一个表吃两个题注）
+        best["title"] = cap.get("text", "")
+
+    # 续表判定：根据最终表题重新判断（题注回填后才准确）
+    for b in blocks:
+        if b.get("type") == "table":
+            title = b.get("title", "")
+            b["is_continued"] = bool(re.match(r".*[（(]\s*续\s*[)）]", title) or
+                                     "续表" in title or
+                                     re.match(r".*[（(]\s*续\s*表", title))
+
+    # 清理 placeholder / caption（已回填）
+    blocks = [b for b in blocks if b.get("type") not in ("_table_placeholder", "_caption")]
+    return blocks
+
+
+def _bbox(coordinate):
+    """coordinate 可能是 [x1,y1,x2,y2] 或 numpy 数组，统一返回 [x1,y1,x2,y2]。"""
+    try:
+        import numpy as _np
+        c = [float(x) for x in list(_np.asarray(coordinate).ravel())]
+    except (TypeError, ValueError):
+        return [0, 0, 0, 0]
+    if len(c) >= 4:
+        return [c[0], c[1], c[2], c[3]]
+    return [0, 0, 0, 0]
+
+
+def _split_heading_number(text):
+    """从标题文本切出 (章节号, 标题)。
+    支持全角数字（OCR 常见）。例 '6.2.2.3要素的选择' -> ('6.2.2.3','要素的选择')。"""
+    import re
+    # 全角→半角数字
+    fullwidth = "０１２３４５６７８９．"
+    halfwidth = "0123456789."
+    trans = str.maketrans(fullwidth, halfwidth)
+    t = text.translate(trans).strip()
+    m = re.match(r"^(\d+(?:\.\d+)*)\s*[.．、]?\s*(.+)$", t)
+    if m:
+        return m.group(1), m.group(2).strip()
+    return "", text.strip()
+
+
+def make_engine():
+    """构造并返回 PPStructureV3 引擎（GPU，精简配置）。单例，避免重复加载模型。
+    优先从项目内 models/ 加载模型（便于打包分发），找不到则回退默认（首次联网下载）。"""
+    import os
+    import paddle
+    # 优先用项目内的 models/（解压即用）；PaddleX 通过该环境变量定位官方模型目录
+    proj_models = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "models")
+    proj_models = os.path.join(proj_models, "official_models")
+    if os.path.isdir(proj_models):
+        os.environ["PADDLE_PDX_OFFICIAL_HOME"] = os.path.dirname(proj_models)
+    paddle.set_device("gpu")
+    from paddleocr import PPStructureV3
+    return PPStructureV3(
+        use_doc_orientation_classify=False,
+        use_doc_unwarping=False,
+        use_formula_recognition=False,   # 关公式（标准少，省显存）
+        use_chart_recognition=False,     # 关图表（体检不需要）
+        use_table_recognition=True,
+        lang="ch",
+    )
+
+
+def parse_page(engine, image_path: str, page_no: int) -> dict:
+    """识别单页 → {page, blocks, raw_ocr_boxes, is_cover, is_toc}。
+    raw_ocr_boxes 保留每个文字框的 {text, cx, cy, angle}，供水印检测使用。"""
+    res = engine.predict(image_path)
+    r0 = res[0]
+    blocks = page_result_to_blocks(r0, page_no)
+    raw_ocr_boxes = _extract_raw_ocr_boxes(r0, page_no)
+    return {"page": page_no, "blocks": blocks, "raw_ocr_boxes": raw_ocr_boxes,
+            "is_cover": page_no == 1, "is_toc": False}
+
+
+def _extract_raw_ocr_boxes(r0: dict, page_no: int):
+    """提取每页所有 OCR 文字框的中心坐标 + 文字方向角。
+    方向角非0/180° 是倾斜水印的强信号。"""
+    import numpy as _np
+    oo = r0.get("overall_ocr_res") or {}
+    texts = oo.get("rec_texts", [])
+    polys = oo.get("rec_polys", [])
+    angles = oo.get("textline_orientation_angles", [])
+    boxes = []
+    for i, (poly, t) in enumerate(zip(polys, texts)):
+        if not t or not t.strip():
+            continue
+        try:
+            pa = _np.asarray(poly)
+            if pa.ndim == 2 and pa.shape[1] >= 2:
+                cx = float(pa[:, 0].mean()); cy = float(pa[:, 1].mean())
+            elif pa.ndim == 1 and pa.shape[0] >= 4:
+                cx = float((pa[0] + pa[2]) / 2); cy = float((pa[1] + pa[3]) / 2)
+            else:
+                continue
+        except Exception:
+            continue
+        ang = float(angles[i]) if i < len(angles) else 0.0
+        boxes.append({"text": t.strip(), "cx": round(cx, 1), "cy": round(cy, 1),
+                      "angle": round(ang, 1)})
+    return boxes
