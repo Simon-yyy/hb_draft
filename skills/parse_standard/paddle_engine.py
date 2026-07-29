@@ -61,6 +61,12 @@ def _safe_int(v, default=1):
         return default
 
 
+# 异常表格护栏：避免 Paddle 吐出超大 HTML 时在内存里展开成巨型栅格
+MAX_TABLE_ROWS = 500
+MAX_TABLE_COLS = 100
+MAX_GRID_CELLS = 50_000
+
+
 def html_table_to_structure(html: str, page_no: int = 0, table_bbox=None):
     """HTML 表格 → 结构化 structure dict（M3）。
 
@@ -80,20 +86,34 @@ def html_table_to_structure(html: str, page_no: int = 0, table_bbox=None):
     p.feed(html or "")
     raw_rows = p.rows
     cells = []
+    repair = []
     if not raw_rows:
         return {"cells": [], "row_count": 0, "col_count": 0,
                 "source": "paddle_table_recognition", "repair_applied": []}
+
+    if len(raw_rows) > MAX_TABLE_ROWS:
+        repair.append(f"truncate_rows:{len(raw_rows)}->{MAX_TABLE_ROWS}")
+        raw_rows = raw_rows[:MAX_TABLE_ROWS]
 
     occupied = {}        # (r,c) -> cell_ref（被某 rowspan 跨行占据）
     max_col = 0
     for ri, row in enumerate(raw_rows):
         ci = 0
         for cell in row:
-            # 跳过被上方 rowspan 占据的列
+            # 跳过被上方 rowspan 占据的列；列索引失控则丢弃该行剩余单元格
+            guard = 0
             while (ri, ci) in occupied:
                 ci += 1
+                guard += 1
+                if ci >= MAX_TABLE_COLS or guard > MAX_TABLE_COLS * 2:
+                    break
+            if ci >= MAX_TABLE_COLS:
+                repair.append(f"drop_overflow_cols_at_row:{ri}")
+                break
             cs = min(max(1, cell["colspan"]), 50)
             rs = min(max(1, cell["rowspan"]), 50)
+            if ci + cs > MAX_TABLE_COLS:
+                cs = max(1, MAX_TABLE_COLS - ci)
             cells.append({
                 "row": ri, "col": ci,
                 "rowspan": rs, "colspan": cs,
@@ -110,9 +130,9 @@ def html_table_to_structure(html: str, page_no: int = 0, table_bbox=None):
             ci += cs
             max_col = max(max_col, ci)
     row_count = len(raw_rows)
-    col_count = max_col
+    col_count = min(max_col, MAX_TABLE_COLS)
     return {"cells": cells, "row_count": row_count, "col_count": col_count,
-            "source": "paddle_table_recognition", "repair_applied": []}
+            "source": "paddle_table_recognition", "repair_applied": repair}
 
 
 def structure_to_grid(structure):
@@ -123,11 +143,18 @@ def structure_to_grid(structure):
     cells = structure.get("cells", []) if structure else []
     if not cells:
         return [], []
-    row_count = structure.get("row_count") or (max(c["row"] for c in cells) + 1)
-    col_count = structure.get("col_count") or (max(c["col"] for c in cells) + 1)
+    row_count = int(structure.get("row_count") or (max(c["row"] for c in cells) + 1))
+    col_count = int(structure.get("col_count") or (max(c["col"] for c in cells) + 1))
+    row_count = max(0, min(row_count, MAX_TABLE_ROWS))
+    col_count = max(0, min(col_count, MAX_TABLE_COLS))
+    if row_count * col_count > MAX_GRID_CELLS or row_count == 0 or col_count == 0:
+        # 异常巨大栅格直接放弃展开，避免内存爆炸
+        return [], []
     grid = [[""] * col_count for _ in range(row_count)]
     for c in cells:
-        r, col, rs, cs = c["row"], c["col"], c["rowspan"], c["colspan"]
+        r, col = int(c["row"]), int(c["col"])
+        rs = min(max(1, int(c.get("rowspan") or 1)), 50)
+        cs = min(max(1, int(c.get("colspan") or 1)), 50)
         text = c["text"]
         for rr in range(rs):
             for cc in range(cs):
@@ -295,38 +322,206 @@ def _split_heading_number(text):
     return "", text.strip()
 
 
-def make_engine():
-    """构造并返回 PPStructureV3 引擎（GPU，精简配置）。单例，避免重复加载模型。
-    优先从项目内 models/ 加载模型（便于打包分发），找不到则回退默认（首次联网下载）。"""
-    import os
+_LOCAL_ENGINE = None
+
+
+def _to_jsonable(obj):
+    """把 PPStructure 预测结果转成可 JSON 传输的纯 Python 结构。"""
+    try:
+        import numpy as _np
+    except ImportError:
+        _np = None
+    if obj is None or isinstance(obj, (str, int, float, bool)):
+        return obj
+    if _np is not None and isinstance(obj, _np.ndarray):
+        return obj.tolist()
+    if _np is not None and isinstance(obj, (_np.floating, _np.integer)):
+        return obj.item()
+    if isinstance(obj, dict):
+        return {str(k): _to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_jsonable(x) for x in obj]
+    # PaddleX Result：优先 .json / 映射接口
+    if hasattr(obj, "json") and not callable(getattr(obj, "json", None)):
+        try:
+            return _to_jsonable(obj.json)
+        except Exception:
+            pass
+    if hasattr(obj, "items") and callable(obj.items):
+        try:
+            return {str(k): _to_jsonable(v) for k, v in obj.items()}
+        except Exception:
+            pass
+    if hasattr(obj, "__dict__"):
+        try:
+            return _to_jsonable(vars(obj))
+        except Exception:
+            pass
+    return str(obj)
+
+
+class HttpOcrEngine:
+    """调用常驻 OCR 服务的轻量客户端，接口兼容 engine.predict(path)->[r0]。
+
+    支持多个 URL（逗号分隔或 list）：每页按 inflight/busy 选更空闲的服务，
+    避免整本文档绑死在一张卡上。
+    """
+
+    def __init__(self, base_url, timeout: float = 600.0):
+        if isinstance(base_url, (list, tuple)):
+            urls = [str(u).strip().rstrip("/") for u in base_url if str(u).strip()]
+        else:
+            urls = [u.strip().rstrip("/") for u in str(base_url).split(",") if u.strip()]
+        if not urls:
+            raise ValueError("HttpOcrEngine: empty URL list")
+        self.urls = urls
+        self.base_url = urls[0]  # 兼容旧日志/封面补扫等读 base_url 的代码
+        self.timeout = timeout
+        self._rr = 0
+        self._pick_lock = __import__("threading").Lock()
+
+    def _health(self, url: str) -> dict:
+        import json
+        import urllib.request
+
+        try:
+            with urllib.request.urlopen(url + "/health", timeout=0.35) as resp:
+                if resp.status != 200:
+                    return {"ready": False, "busy": True, "inflight": 10**6}
+                data = json.loads(resp.read().decode("utf-8"))
+                return {
+                    "ready": bool(data.get("ready") or data.get("ok")),
+                    "busy": bool(data.get("busy", False)),
+                    "inflight": int(data.get("inflight") or 0),
+                }
+        except Exception:
+            # 超时多半是该卡正在推理（GIL/忙），当作很忙而不是宕机
+            return {"ready": True, "busy": True, "inflight": 10**5}
+
+    def _pick_url(self) -> str:
+        if len(self.urls) == 1:
+            return self.urls[0]
+        scored = []
+        for i, u in enumerate(self.urls):
+            st = self._health(u)
+            scored.append((
+                int(st.get("inflight") or 0),
+                1 if st.get("busy") else 0,
+                i,  # 稳定次序，再配合 rr 打散
+                u,
+            ))
+        scored.sort()
+        # 若前两名同样闲，用轮询打散，避免永远选 urls[0]
+        if len(scored) >= 2 and scored[0][0] == scored[1][0] and scored[0][1] == scored[1][1]:
+            with self._pick_lock:
+                self._rr += 1
+                return self.urls[self._rr % len(self.urls)]
+        return scored[0][3]
+
+    def predict(self, image_path: str):
+        import json
+        import urllib.error
+        import urllib.request
+
+        url = self._pick_url()
+        payload = json.dumps({"image_path": os.path.abspath(image_path)}).encode("utf-8")
+        req = urllib.request.Request(
+            url + "/v1/predict",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace") if e.fp else ""
+            raise RuntimeError(f"OCR service HTTP {e.code}: {body[:500]}") from e
+        except Exception as e:
+            # 单卡失败时尝试另一张（若有）
+            others = [u for u in self.urls if u != url]
+            if not others:
+                raise RuntimeError(f"OCR service call failed ({url}): {e}") from e
+            alt = others[0]
+            try:
+                req2 = urllib.request.Request(
+                    alt + "/v1/predict",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2, timeout=self.timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                url = alt
+            except Exception as e2:
+                raise RuntimeError(
+                    f"OCR service call failed ({url} then {alt}): {e}; {e2}"
+                ) from e2
+        if not data.get("ok"):
+            raise RuntimeError(f"OCR service error ({url}): {data.get('error') or data}")
+        return [data["result"]]
+
+
+def make_local_engine():
+    """本进程内加载 PPStructureV3（真正单例）。供 OCR 常驻服务使用。"""
+    global _LOCAL_ENGINE
+    if _LOCAL_ENGINE is not None:
+        return _LOCAL_ENGINE
     import paddle
-    # 优先用项目内的 models/（解压即用）；PaddleX 通过该环境变量定位官方模型目录
-    proj_models = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "models")
-    proj_models = os.path.join(proj_models, "official_models")
+    proj_models = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "models",
+        "official_models",
+    )
     if os.path.isdir(proj_models):
         os.environ["PADDLE_PDX_OFFICIAL_HOME"] = os.path.dirname(proj_models)
     paddle.set_device("gpu")
     from paddleocr import PPStructureV3
-    return PPStructureV3(
+    _LOCAL_ENGINE = PPStructureV3(
         use_doc_orientation_classify=False,
         use_doc_unwarping=False,
-        use_formula_recognition=False,   # 关公式（标准少，省显存）
-        use_chart_recognition=False,     # 关图表（体检不需要）
+        use_formula_recognition=False,
+        use_chart_recognition=False,
         use_table_recognition=True,
         lang="ch",
     )
+    return _LOCAL_ENGINE
+
+
+def make_engine():
+    """构造 OCR 引擎。
+
+    - OCR_HTTP_URLS / OCR_HTTP_URL：常驻服务（可多地址逗号分隔，按页负载均衡）
+    - 若 OCR_HTTP_FORCE=1 且未设 URL：直接报错，避免误加载本进程模型打爆显存
+    - 否则本进程加载 PPStructureV3（真正单例）
+    """
+    urls = (os.environ.get("OCR_HTTP_URLS") or os.environ.get("OCR_HTTP_URL") or "").strip()
+    if urls:
+        print(f"[paddle] use OCR service(s): {urls}", flush=True)
+        return HttpOcrEngine(urls)
+    force = (os.environ.get("OCR_HTTP_FORCE") or "").strip().lower() in {"1", "true", "yes"}
+    if force:
+        raise RuntimeError(
+            "OCR_HTTP_FORCE=1 但未设置 OCR_HTTP_URL/OCR_HTTP_URLS，拒绝本进程加载 PP-StructureV3"
+        )
+    return make_local_engine()
 
 
 def parse_page(engine, image_path: str, page_no: int) -> dict:
     """识别单页 → {page, blocks, raw_ocr_boxes, is_cover, is_toc}。
     raw_ocr_boxes 保留每个文字框的 {text, cx, cy, angle}，供水印检测使用。"""
-    res = engine.predict(image_path)
-    r0 = res[0]
-    blocks = page_result_to_blocks(r0, page_no)
-    raw_ocr_boxes = _extract_raw_ocr_boxes(r0, page_no)
-    return {"page": page_no, "blocks": blocks, "raw_ocr_boxes": raw_ocr_boxes,
-            "is_cover": page_no == 1, "is_toc": False}
-
+    try:
+        res = engine.predict(image_path)
+        r0 = res[0]
+        blocks = page_result_to_blocks(r0, page_no)
+        raw_ocr_boxes = _extract_raw_ocr_boxes(r0, page_no)
+        return {"page": page_no, "blocks": blocks, "raw_ocr_boxes": raw_ocr_boxes,
+                "is_cover": page_no == 1, "is_toc": False}
+    except MemoryError:
+        print(f"[paddle][oom] page={page_no} 触发 MemoryError，跳过本页: {image_path}",
+              flush=True)
+        return {"page": page_no, "blocks": [], "raw_ocr_boxes": [],
+                "is_cover": page_no == 1, "is_toc": False, "oom_skipped": True}
 
 def _extract_raw_ocr_boxes(r0: dict, page_no: int):
     """提取每页所有 OCR 文字框的中心坐标 + 文字方向角。

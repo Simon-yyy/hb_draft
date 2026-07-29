@@ -10,6 +10,156 @@ import argparse
 import os
 import sys
 
+# 单页像素护栏：防止异常 MediaBox / 超高 DPI 一次分配出几十～上百 GB 位图
+MAX_PAGE_PIXELS = 25_000_000  # ≈25MP，约 5000×5000
+# 对齐 Paddle max_side≈4000：渲染超过此边长多半会被模型再缩一次，纯浪费
+MAX_PAGE_SIDE = 4_000
+# OCR 目标最长边（可用 OCR_TARGET_MAX_SIDE 覆盖）；略低于护栏，给预处理留余量
+DEFAULT_OCR_TARGET_MAX_SIDE = 3_600
+# MediaBox 单边超过此值（pt）视为「像素当点」的巨型扫描页，启用自适应 DPI
+LARGE_PAGE_PT_THRESHOLD = 1_200
+
+
+def _env_int(name: str, default: int) -> int:
+    import os
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def ocr_target_max_side() -> int:
+    return max(1024, _env_int("OCR_TARGET_MAX_SIDE", DEFAULT_OCR_TARGET_MAX_SIDE))
+
+
+def dpi_for_target_side(max_side_pt: float, requested_dpi: int, target_max_side: int | None = None) -> int:
+    """把 requested_dpi 下调到「渲染后最长边 ≤ target」所需的 DPI。"""
+    target = int(target_max_side or ocr_target_max_side())
+    max_pt = max(1.0, float(max_side_pt))
+    # 理论 DPI：target_px = max_pt * dpi / 72  →  dpi = target * 72 / max_pt
+    capped = int(target * 72.0 / max_pt)
+    capped = max(72, capped)
+    return max(72, min(int(requested_dpi), capped))
+
+
+def probe_max_page_side_pt(pdf_path: str, sample_pages: int = 3) -> float:
+    """抽样前几页，返回 MediaBox 最长边（pt）。失败返回 0。"""
+    import fitz
+
+    try:
+        doc = fitz.open(pdf_path)
+    except Exception:
+        return 0.0
+    try:
+        n = len(doc)
+        if n <= 0:
+            return 0.0
+        sides = []
+        for i in range(min(sample_pages, n)):
+            r = doc[i].rect
+            sides.append(max(float(r.width), float(r.height)))
+        return max(sides) if sides else 0.0
+    finally:
+        doc.close()
+
+
+def adapt_dpi_plan(
+    pdf_path: str,
+    dpi: int,
+    fallback_dpi: int,
+    preface_dpi: int,
+    cover_date_dpi: int,
+) -> tuple[int, int, int, int, dict]:
+    """巨型扫描页自动降 DPI；普通 A4 原样返回。
+
+    返回 (dpi, fallback_dpi, preface_dpi, cover_date_dpi, info)。
+    info 含 max_page_pt / adapted / target_max_side。
+    """
+    import os
+
+    enabled = (os.environ.get("OCR_ADAPTIVE_DPI") or "1").strip().lower() not in {
+        "0", "false", "no", "off",
+    }
+    max_pt = probe_max_page_side_pt(pdf_path)
+    target = ocr_target_max_side()
+    hd_target = max(target, _env_int("OCR_TARGET_MAX_SIDE_HD", 4_000))
+    info = {
+        "max_page_pt": round(max_pt, 1),
+        "target_max_side": target,
+        "hd_target_max_side": hd_target,
+        "adapted": False,
+        "enabled": enabled,
+    }
+    if not enabled or max_pt < LARGE_PAGE_PT_THRESHOLD:
+        return dpi, fallback_dpi, preface_dpi, cover_date_dpi, info
+
+    new_dpi = dpi_for_target_side(max_pt, dpi, target)
+    new_fb = dpi_for_target_side(max_pt, fallback_dpi, hd_target)
+    new_pref = dpi_for_target_side(max_pt, preface_dpi, hd_target)
+    new_cov = dpi_for_target_side(max_pt, cover_date_dpi, hd_target)
+    info["adapted"] = (
+        new_dpi != dpi
+        or new_fb != fallback_dpi
+        or new_pref != preface_dpi
+        or new_cov != cover_date_dpi
+    )
+    info["dpi"] = {"from": dpi, "to": new_dpi}
+    info["fallback_dpi"] = {"from": fallback_dpi, "to": new_fb}
+    info["preface_dpi"] = {"from": preface_dpi, "to": new_pref}
+    info["cover_date_dpi"] = {"from": cover_date_dpi, "to": new_cov}
+    return new_dpi, new_fb, new_pref, new_cov, info
+
+
+def _dpi_for_clip(clip, base_dpi: int, target_max_side: int | None = None) -> int:
+    """缩心裁切后：把 DPI 抬到让内容最长边接近 OCR 目标边长。"""
+    target = int(target_max_side or ocr_target_max_side())
+    try:
+        max_pt = max(float(clip.width), float(clip.height))
+    except Exception:
+        return int(base_dpi)
+    if max_pt <= 1:
+        return int(base_dpi)
+    ideal = int(target * 72.0 / max_pt)
+    # 上限避免单页过大；下限不低于原 DPI
+    return max(int(base_dpi), min(ideal, 420))
+
+
+def _safe_zoom_for_rect(width_pt: float, height_pt: float, dpi: int) -> float:
+    """按目标 DPI 计算 zoom，必要时自动下调以免超过像素护栏。"""
+    zoom = float(dpi) / 72.0
+    w = max(0.0, float(width_pt)) * zoom
+    h = max(0.0, float(height_pt)) * zoom
+    if w <= 0 or h <= 0:
+        return zoom
+    scale = 1.0
+    pixels = w * h
+    max_pixels = _env_int("OCR_MAX_PAGE_PIXELS", MAX_PAGE_PIXELS)
+    max_side = _env_int("OCR_MAX_PAGE_SIDE", MAX_PAGE_SIDE)
+    if pixels > max_pixels:
+        scale = min(scale, (max_pixels / pixels) ** 0.5)
+    side = max(w, h) * scale
+    if side > max_side:
+        scale = min(scale, max_side / max(w, h))
+    return zoom * scale
+
+
+def _pixmap_for_page(page, dpi: int, clip=None):
+    import fitz
+
+    rect = clip if clip is not None else page.rect
+    zoom = _safe_zoom_for_rect(rect.width, rect.height, dpi)
+    matrix = fitz.Matrix(zoom, zoom)
+    if zoom < (dpi / 72.0) * 0.999:
+        print(
+            f"[pdf_render] 页尺寸过大，DPI {dpi}→有效缩放 {zoom * 72:.0f} "
+            f"(rect={rect.width:.1f}x{rect.height:.1f}pt)",
+            flush=True,
+        )
+    return page.get_pixmap(matrix=matrix, clip=clip, alpha=False)
+
 
 def render_pdf_to_pages(pdf_path: str, out_dir: str, dpi: int = 200, start_page: int = 1, end_page: int = None):
     """渲染 PDF 每页为 PNG。返回 [(page_no, png_path), ...]。
@@ -24,14 +174,14 @@ def render_pdf_to_pages(pdf_path: str, out_dir: str, dpi: int = 200, start_page:
     n = len(doc)
     if end_page is None or end_page > n:
         end_page = n
-    # dpi → 缩放矩阵。fitz 默认 72dpi。
-    zoom = dpi / 72.0
-    matrix = fitz.Matrix(zoom, zoom)
 
     results = []
     for pno in range(start_page - 1, end_page):
         page = doc[pno]
-        pix = page.get_pixmap(matrix=matrix, alpha=False)
+        from corelib import pdf_profile
+        clip = pdf_profile.detect_inset_content_clip(page)
+        use_dpi = _dpi_for_clip(clip, dpi) if clip is not None else dpi
+        pix = _pixmap_for_page(page, use_dpi, clip=clip)
         fname = f"page_{pno+1:04d}.png"
         fpath = os.path.join(out_dir, fname)
         pix.save(fpath)
@@ -45,6 +195,7 @@ def render_pdf_to_versions(pdf_path: str, out_dir: str, dpi: int = 180,
     """新版渲染：原始渲染图只写一次到 pages/raw/page_XXXX.png（永不被清洗覆盖）。
 
     同时采集每页 PDF 画像（文字层/图片/尺寸/整页图判定）。
+    对「缩心扫描」（内容缩在页心）自动按内容框裁切后再渲染，避免 OCR 有效 DPI 过低。
 
     返回 (results, page_profiles)：
       results        = [(page_no, raw_png_abs_path), ...]
@@ -63,20 +214,35 @@ def render_pdf_to_versions(pdf_path: str, out_dir: str, dpi: int = 180,
     n = len(doc)
     if end_page is None or end_page > n:
         end_page = n
-    zoom = dpi / 72.0
-    matrix = fitz.Matrix(zoom, zoom)
 
     results = []
     page_profiles = []
+    inset_n = 0
     for pno in range(start_page - 1, end_page):
         page = doc[pno]
-        pix = page.get_pixmap(matrix=matrix, alpha=False)
+        profile = pdf_profile.profile_page(page, pno + 1)
+        clip = None
+        use_dpi = dpi
+        if profile.get("is_inset_scan") and profile.get("content_clip"):
+            try:
+                clip = fitz.Rect(profile["content_clip"])
+                use_dpi = _dpi_for_clip(clip, dpi)
+                inset_n += 1
+            except Exception:
+                clip = None
+                use_dpi = dpi
+        pix = _pixmap_for_page(page, use_dpi, clip=clip)
         fname = f"page_{pno+1:04d}.png"
         fpath = os.path.join(raw_dir, fname)
         pix.save(fpath)
         results.append((pno + 1, fpath))
-        page_profiles.append(pdf_profile.profile_page(page, pno + 1))
+        page_profiles.append(profile)
     doc.close()
+    if inset_n:
+        print(
+            f"[pdf_render] 缩心扫描裁切：{inset_n}/{len(results)} 页按内容框放大渲染",
+            flush=True,
+        )
     return results, page_profiles
 
 
@@ -94,8 +260,6 @@ def render_page_crop(pdf_path: str, page_no: int, bbox, out_path: str, dpi: int 
         doc.close()
         raise ValueError(f"page_no {page_no} 越界（共 {len(doc)} 页）")
     page = doc[page_no - 1]
-    zoom = dpi / 72.0
-    matrix = fitz.Matrix(zoom, zoom)
 
     try:
         x0, y0, x1, y1 = [float(v) for v in bbox]
@@ -110,15 +274,16 @@ def render_page_crop(pdf_path: str, page_no: int, bbox, out_path: str, dpi: int 
     except (TypeError, ValueError):
         clip = None
 
-    pix = page.get_pixmap(matrix=matrix, clip=clip, alpha=False)
+    pix = _pixmap_for_page(page, dpi, clip=clip)
     pix.save(out_path)
     doc.close()
     return out_path
 
 
 def render_page_hd(pdf_path: str, page_no: int, out_path: str, dpi: int = 260):
-    """以高 DPI 重新整页渲染（扫描页兜底用）。"""
+    """以高 DPI 重新渲染（扫描页兜底用）；缩心页自动裁内容框。"""
     import fitz
+    from corelib import pdf_profile
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     doc = fitz.open(pdf_path)
@@ -126,9 +291,9 @@ def render_page_hd(pdf_path: str, page_no: int, out_path: str, dpi: int = 260):
         doc.close()
         raise ValueError(f"page_no {page_no} 越界（共 {len(doc)} 页）")
     page = doc[page_no - 1]
-    zoom = dpi / 72.0
-    matrix = fitz.Matrix(zoom, zoom)
-    pix = page.get_pixmap(matrix=matrix, alpha=False)
+    clip = pdf_profile.detect_inset_content_clip(page)
+    use_dpi = _dpi_for_clip(clip, dpi) if clip is not None else dpi
+    pix = _pixmap_for_page(page, use_dpi, clip=clip)
     pix.save(out_path)
     doc.close()
     return out_path

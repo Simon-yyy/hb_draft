@@ -8,9 +8,20 @@ _STD_NO_RE = re.compile(
     r"(?:GB/T|GB|QX/T|YY/T|HG/T|QB/T|AQ|Q/[\w\u4e00-\u9fff]+)\s*[\d．.\-—]+(?:[-—]\d{4})?",
     re.I,
 )
-_DATE_PUB_RE = re.compile(r"(\d{4}[-—/年]\d{1,2}[-—/月]\d{1,2})\s*发布")
-_DATE_IMPL_RE = re.compile(r"(\d{4}[-—/年]\d{1,2}[-—/月]\d{1,2})\s*实施")
-_SIMPLE_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+_DATE_PUB_RE = re.compile(
+    r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)\s*发布"
+)
+_DATE_IMPL_RE = re.compile(
+    r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)\s*实施"
+)
+_SIMPLE_DATE_RE = re.compile(
+    r"(\d{4})\s*[-—./年]\s*(\d{1,2})\s*[-—./月]\s*(\d{1,2})\s*日?"
+)
+_DATE_BOTH_LINE_RE = re.compile(
+    r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)\s*发布"
+    r".{0,40}?"
+    r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)\s*实施"
+)
 _ICS_RE = re.compile(
     r"ICS\s*[：:]?\s*(\d{2})\s*[.\-．—\s]+\s*(\d{2,3})(?:\s*[.\-．—]\s*(\d{1,3}))?",
     re.I,
@@ -50,10 +61,13 @@ def _empty_meta() -> dict:
 
 
 def _norm_date(s: str) -> str:
-    m = re.search(r"(\d{4})[-—/年](\d{1,2})[-—/月](\d{1,2})", s)
+    m = re.search(
+        r"(\d{4})\s*[-—./年]\s*(\d{1,2})\s*[-—./月]\s*(\d{1,2})",
+        s or "",
+    )
     if m:
         return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
-    return s
+    return (s or "").strip()
 
 
 def _norm_std_no(s: str) -> str:
@@ -350,20 +364,25 @@ def extract_cover_from_pages(page_results: list) -> dict:
         m = _STD_NO_RE.search(line)
         if m and not meta["standard_number"]:
             meta["standard_number"] = _norm_std_no(m.group(0))
+        m_both = _DATE_BOTH_LINE_RE.search(line)
+        if m_both:
+            meta["publish_date"] = _norm_date(m_both.group(1))
+            meta["implement_date"] = _norm_date(m_both.group(2))
+            continue
         m = _DATE_PUB_RE.search(line)
         if m:
             meta["publish_date"] = _norm_date(m.group(1))
         elif "发布" in line and not meta["publish_date"]:
             dm = _SIMPLE_DATE_RE.search(line)
             if dm:
-                meta["publish_date"] = dm.group(1)
+                meta["publish_date"] = _norm_date(dm.group(0))
         m = _DATE_IMPL_RE.search(line)
         if m:
             meta["implement_date"] = _norm_date(m.group(1))
         elif "实施" in line and not meta["implement_date"]:
             dm = _SIMPLE_DATE_RE.search(line)
             if dm:
-                meta["implement_date"] = dm.group(1)
+                meta["implement_date"] = _norm_date(dm.group(0))
 
     title_candidates = []
     for line in lines:

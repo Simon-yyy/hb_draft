@@ -22,6 +22,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SKILLS = ROOT / "skills"
 
+# 继承 batch 下发的地址空间上限，防止 OCR 子进程把整机吃光
+try:
+    from corelib.mem_limit import apply_address_space_limit_gb
+    _mem = apply_address_space_limit_gb()
+    if _mem:
+        print(f"[mem-limit] run_all RLIMIT_AS≤{_mem:g}GiB", flush=True)
+except Exception:
+    pass
+
 
 def run(cmd):
     print(f"\n$ {' '.join(str(c) for c in cmd)}", flush=True)

@@ -24,12 +24,21 @@ from corelib.llm_client import vision_json
 from skills.parse_standard import prompts
 from skills.parse_standard.assemble import assemble
 
+try:
+    from corelib.mem_limit import apply_address_space_limit_gb
+    _mem = apply_address_space_limit_gb()
+    if _mem:
+        print(f"[mem-limit] parse RLIMIT_AS≤{_mem:g}GiB", flush=True)
+except Exception:
+    pass
+
 
 def parse_pages(pdf_path, out_dir, *, start=1, end=None, dpi=180,
                 page_only=None, model=None, engine="paddle", rm_watermark=True,
                 fallback_dpi=260, enable_scan_fallback=True,
                 enable_vision_fallback=False, enable_preface_recover=True,
-                preface_dpi=280):
+                preface_dpi=280, enable_cover_date_recover=True,
+                cover_date_dpi=300):
     """渲染并逐页识别。engine: 'paddle'(本地GPU) 或 'vision'(视觉API)。
 
     证据保全（M1+）：原始渲染图只写一次到 pages/raw/，永不被清洗覆盖；
@@ -44,6 +53,11 @@ def parse_pages(pdf_path, out_dir, *, start=1, end=None, dpi=180,
     enable_vision_fallback: 是否对失败表区域启用视觉模型兜底（默认 False；无 Key 时降级为人工复核）。
     enable_preface_recover: 起草单位缺失时对第 2–5 页高清补扫（默认 True）。
     preface_dpi: 前言补扫分辨率（默认 280）。
+    enable_cover_date_recover: 发布/实施日期缺失时对第 1 页底部高清裁剪补扫（默认 True）。
+    cover_date_dpi: 封面日期补扫 DPI（默认 300）。
+
+    巨型扫描页（MediaBox 单边 ≥1200pt）默认自适应降 DPI（OCR_ADAPTIVE_DPI=0 可关），
+    避免 2480×3507pt 一类页面被渲成超大图再被 Paddle 压回 4000 边。
 
     返回 (results, page_profiles, page_artifacts)：
       results          = [page_result_dict, ...]    每页 OCR 结果（缓存于 pages/page_XXXX.json）
@@ -51,6 +65,18 @@ def parse_pages(pdf_path, out_dir, *, start=1, end=None, dpi=180,
       page_artifacts   = {page_no: {raw/clean/ocr_input 路径 + 预处理评分}}
     """
     pages_dir = os.path.join(out_dir, "pages")
+    dpi, fallback_dpi, preface_dpi, cover_date_dpi, dpi_info = pdf_render.adapt_dpi_plan(
+        pdf_path, dpi, fallback_dpi, preface_dpi, cover_date_dpi)
+    if dpi_info.get("adapted"):
+        print(
+            f"[pdf_render] 大页自适应 DPI：max_pt={dpi_info.get('max_page_pt')} "
+            f"dpi {dpi_info['dpi']['from']}→{dpi_info['dpi']['to']} "
+            f"fallback {dpi_info['fallback_dpi']['from']}→{dpi_info['fallback_dpi']['to']} "
+            f"preface {dpi_info['preface_dpi']['from']}→{dpi_info['preface_dpi']['to']} "
+            f"cover {dpi_info['cover_date_dpi']['from']}→{dpi_info['cover_date_dpi']['to']} "
+            f"(target_side≤{dpi_info.get('target_max_side')})",
+            flush=True,
+        )
     # 1) 渲染到 pages/raw/ 并采集 PDF 画像（raw 永不被覆盖）
     raw_pages, page_profiles = pdf_render.render_pdf_to_versions(
         pdf_path, out_dir, dpi=dpi,
@@ -159,7 +185,7 @@ def parse_pages(pdf_path, out_dir, *, start=1, end=None, dpi=180,
         # 重排 results 按页号
         results = [res_by_page[pno] for pno in sorted(res_by_page)]
 
-    # 8) 前言补扫：起草单位仍缺失时，对第 2–5 页高清重识别（仅 paddle）
+    # 8) 前言补扫：缺起草单位，或质量门判定水印残缺/截断时高清重识别（仅 paddle）
     if (
         enable_preface_recover
         and not page_only
@@ -193,6 +219,37 @@ def parse_pages(pdf_path, out_dir, *, start=1, end=None, dpi=180,
                         json.dump(pr, f, ensure_ascii=False, indent=2)
         except Exception as e:
             print(f"[warn] 前言补扫失败: {e}", file=sys.stderr)
+            results = [res_by_page[pno] for pno in sorted(res_by_page)]
+
+    # 9) 封面日期补扫：发布/实施缺失时，对第 1 页底部高清裁剪（仅 paddle）
+    if (
+        enable_cover_date_recover
+        and not page_only
+        and engine == "paddle"
+        and hasattr(recog, "engine")
+        and 1 in res_by_page
+    ):
+        try:
+            from skills.parse_standard.cover_date_recover import recover_cover_dates
+
+            info = recover_cover_dates(
+                recog.engine,
+                pdf_path,
+                out_dir,
+                pages_dir,
+                res_by_page,
+                dpi=cover_date_dpi or 300,
+            )
+            results = [res_by_page[pno] for pno in sorted(res_by_page)]
+            if info.get("improved"):
+                print(
+                    f"[cover-date] 已写入日期 "
+                    f"发布={info.get('publish_date') or '-'} "
+                    f"实施={info.get('implement_date') or '-'}",
+                    flush=True,
+                )
+        except Exception as e:
+            print(f"[warn] 封面日期补扫失败: {e}", file=sys.stderr)
             results = [res_by_page[pno] for pno in sorted(res_by_page)]
 
     return results, page_profiles, page_artifacts
@@ -314,10 +371,13 @@ def _rel(base, path):
 
 
 def _make_paddle_recognizer():
-    """本地 PP-StructureV3 引擎（单例）。返回 recog(png_path, page_no) -> dict。"""
+    """Paddle 引擎（HTTP 常驻优先，否则本进程加载）。返回 recog(png_path, page_no) -> dict。"""
     from skills.parse_standard import paddle_engine
     eng = paddle_engine.make_engine()
-    print("[engine] PP-StructureV3 on GPU loaded", flush=True)
+    if isinstance(eng, paddle_engine.HttpOcrEngine):
+        print(f"[engine] OCR via HTTP {eng.base_url}", flush=True)
+    else:
+        print("[engine] PP-StructureV3 on GPU loaded", flush=True)
 
     def recog(png_path, page_no):
         return paddle_engine.parse_page(eng, png_path, page_no)
@@ -358,9 +418,18 @@ def main():
                     help="关闭前言页起草单位高清补扫")
     ap.add_argument("--preface-dpi", type=int, default=280,
                     help="前言补扫 DPI（默认280）")
+    ap.add_argument("--no-cover-date-recover", action="store_true",
+                    help="关闭封面底部发布/实施日期高清补扫")
+    ap.add_argument("--cover-date-dpi", type=int, default=300,
+                    help="封面日期补扫 DPI（默认300）")
     ap.add_argument("--vision-fallback", action="store_true",
                     help="对失败表格区域启用视觉模型兜底（默认关闭；无API Key时降级为人工复核）")
+    ap.add_argument("--no-adaptive-dpi", action="store_true",
+                    help="关闭巨型扫描页自适应降 DPI（默认开启；也可用 OCR_ADAPTIVE_DPI=0）")
     args = ap.parse_args()
+
+    if args.no_adaptive_dpi:
+        os.environ["OCR_ADAPTIVE_DPI"] = "0"
 
     doc_id = args.doc_id or os.path.splitext(os.path.basename(args.pdf))[0]
     out_dir = args.out or os.path.join("output", doc_id)
@@ -375,7 +444,9 @@ def main():
         enable_scan_fallback=not args.no_scan_fallback,
         enable_vision_fallback=args.vision_fallback,
         enable_preface_recover=not args.no_preface_recover,
-        preface_dpi=args.preface_dpi)
+        preface_dpi=args.preface_dpi,
+        enable_cover_date_recover=not args.no_cover_date_recover,
+        cover_date_dpi=args.cover_date_dpi)
 
     # 水印/页眉页脚 标注（多页聚合检测，page_only 单页时跳过）
     # 策略：打标签不删除，原文保留，避免误伤封面/引用等关键信息

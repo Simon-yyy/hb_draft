@@ -16,6 +16,7 @@
   python scripts/batch_run.py "Z:\\行标文件\\需解析行标_part003" --resume          # 默认已开启
   python scripts/batch_run.py "Z:\\行标文件\\需解析行标_part003" --force           # 强制全量重跑
   python scripts/batch_run.py "Z:\\行标文件\\需解析行标_part003" --retry-failed    # 只重试失败项
+  python scripts/batch_run.py "..." --include-deferred   # 把此前延后的超大扫描件纳入本轮
 """
 from __future__ import annotations
 
@@ -29,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +40,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 LEGACY_STATE_DIR = ROOT / "output" / "_batch_state"
+
+# 超大扫描件：MediaBox 把像素当点（如 2480×3507），默认延后，避免拖垮整批
+DEFAULT_MEGA_SIDE_PT = 2000.0
 
 
 def make_doc_id(pdf_path: Path) -> str:
@@ -76,6 +81,93 @@ def list_pdfs(input_dir: Path, *, recursive: bool) -> list[Path]:
         seen.add(key)
         out.append(p)
     return out
+
+
+def probe_mega_scan(pdf_path: Path, *, side_pt: float = DEFAULT_MEGA_SIDE_PT) -> dict | None:
+    """若抽样页 MediaBox 最长边 ≥ side_pt，视为超大扫描件，返回画像；否则 None。"""
+    try:
+        import fitz
+    except Exception:
+        return None
+    try:
+        doc = fitz.open(pdf_path)
+    except Exception as e:
+        return {"error": str(e), "max_side_pt": 0.0, "pages": 0}
+    try:
+        n = len(doc)
+        max_side = 0.0
+        for i in range(min(3, n)):
+            r = doc[i].rect
+            max_side = max(max_side, float(r.width), float(r.height))
+        size_mb = pdf_path.stat().st_size / (1024 * 1024)
+        if max_side < float(side_pt):
+            return None
+        return {
+            "max_side_pt": round(max_side, 1),
+            "pages": n,
+            "size_mb": round(size_mb, 1),
+            "threshold_pt": float(side_pt),
+        }
+    finally:
+        doc.close()
+
+
+def write_deferred_manifest(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+                "count": len(rows),
+                "items": rows,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    txt = path.with_suffix(".txt")
+    lines = [
+        f"# deferred mega-scan PDFs  count={len(rows)}  {datetime.now().isoformat(timespec='seconds')}",
+        "# pdf\\tpages\\tmax_side_pt\\tsize_mb\\tdoc_id",
+    ]
+    for r in rows:
+        lines.append(
+            f"{r.get('pdf','')}\t{r.get('pages','')}\t{r.get('max_side_pt','')}\t"
+            f"{r.get('size_mb','')}\t{r.get('doc_id','')}"
+        )
+    txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def derive_deferred_mega_dir(deliver_root: Path) -> Path:
+    """交付根下统一目录：延后处理_超大扫描（各 part 共用，不按 part 再建子目录）。"""
+    return deliver_root / "延后处理_超大扫描"
+
+
+def stage_deferred_pdfs(rows: list[dict], dest_dir: Path) -> list[str]:
+    """把延后超大件 PDF 拷到 dest_dir（按原文件名）。返回已拷贝文件名。"""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    for r in rows:
+        src = Path(str(r.get("pdf") or ""))
+        if not src.is_file():
+            print(f"[deferred][warn] 源 PDF 不存在: {src}", flush=True)
+            continue
+        dst = dest_dir / src.name
+        try:
+            if dst.exists() and dst.stat().st_size == src.stat().st_size:
+                copied.append(src.name)
+                continue
+            if dst.exists():
+                print(
+                    f"[deferred][warn] 同名已存在且大小不同，覆盖: {dst.name}",
+                    flush=True,
+                )
+            shutil.copy2(src, dst)
+            copied.append(src.name)
+        except OSError as e:
+            print(f"[deferred][warn] 拷贝失败 {src.name}: {e}", flush=True)
+    return copied
 
 
 def _state_filename(input_dir: Path) -> str:
@@ -197,6 +289,12 @@ def pipeline_done(out_dir: Path, stage: str) -> bool:
 def decide_action(out_dir: Path, stage: str, *, resume: bool, force: bool,
                   retry_failed: bool, ck_status: str) -> str:
     """返回: skip | run | stage2_only | force_run"""
+    # 进程崩溃后残留的 running/queued/interrupted 一律不当成功，按磁盘产物重判
+    if ck_status in ("running", "queued", "interrupted"):
+        ck_status = ""
+    if ck_status == "deferred":
+        # 延后项默认不当成功；是否本轮跑由调用方在入队前决定
+        ck_status = ""
     if force:
         return "force_run"
     if retry_failed:
@@ -227,6 +325,7 @@ def run_one(
     *,
     stage_override: str | None = None,
     gpu_id: int | None = None,
+    gpu_ids: list[int] | None = None,
 ) -> int:
     stage = stage_override or args.stage
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -245,16 +344,73 @@ def run_one(
     if args.no_audit:
         cmd.append("--no-audit")
     env = os.environ.copy()
+    # 巨型扫描页自适应降 DPI（parse 内默认开；此处显式写入便于日志/子进程一致）
+    env.setdefault("OCR_ADAPTIVE_DPI", "1")
     gpu_tag = ""
-    if gpu_id is not None:
-        env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-        gpu_tag = f" gpu={gpu_id}"
+    # 开工瞬间按 OCR 服务空闲度选卡（默认开）；无服务时回退传入的 gpu_id
+    pick_ids = list(gpu_ids) if gpu_ids else ([gpu_id] if gpu_id is not None else [])
+    acquired_gid: int | None = None
+    if pick_ids:
+        idle_pick = (os.environ.get("OCR_HTTP_IDLE_PICK") or "1").strip().lower() not in {
+            "0", "false", "no", "off",
+        }
+        if idle_pick and len(pick_ids) > 1:
+            gid, ocr_url = pick_ocr_endpoint(pick_ids)
+        else:
+            gid = int(pick_ids[0] if gpu_id is None else gpu_id)
+            base = (os.environ.get("OCR_SERVICE_BASE") or "http://127.0.0.1").rstrip("/")
+            port0 = int(os.environ.get("OCR_SERVICE_PORT0") or 9100)
+            port1 = int(os.environ.get("OCR_SERVICE_PORT1") or 9101)
+            port = port0 if gid % 2 == 0 else port1
+            ocr_url = f"{base}:{port}"
+        env["CUDA_VISIBLE_DEVICES"] = str(gid)
+        gpu_tag = f" gpu={gid}"
+        multi = _ocr_urls_for_gpus(pick_ids)
+        force = (os.environ.get("OCR_HTTP_FORCE") or "").strip() in {"1", "true", "yes"}
+        disable_http = (os.environ.get("OCR_HTTP_DISABLE") or "").strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+        # 仅当显式 FORCE，或 /health 探测成功时走 HTTP；服务已停则本进程加载模型
+        use_http = (not disable_http) and (
+            force or bool(_ocr_service_status(ocr_url, use_cache=False).get("probe_ok"))
+        )
+        if use_http:
+            # 多卡时注入 URL 列表，parse 内按页负载均衡；单卡仍用单个 URL
+            if "," in multi:
+                env["OCR_HTTP_URLS"] = multi
+                env.pop("OCR_HTTP_URL", None)
+                gpu_tag += f" ocr=[{multi}]"
+            else:
+                env["OCR_HTTP_URL"] = ocr_url
+                env.pop("OCR_HTTP_URLS", None)
+                gpu_tag += f" ocr={ocr_url}"
+        else:
+            env.pop("OCR_HTTP_URL", None)
+            env.pop("OCR_HTTP_URLS", None)
+            gpu_tag += " ocr=local"
+        with _OCR_LOCAL_LOCK:
+            _OCR_LOCAL_INFLIGHT[gid] = int(_OCR_LOCAL_INFLIGHT.get(gid, 0)) + 1
+            acquired_gid = gid
+    mem_gb = float(getattr(args, "worker_mem_gb", 0) or 0)
+    preexec = None
+    if mem_gb > 0:
+        from corelib.mem_limit import preexec_address_space_limit_gb
+        env["BATCH_WORKER_MEM_GB"] = str(mem_gb)
+        preexec = preexec_address_space_limit_gb(mem_gb)
+        gpu_tag += f" mem≤{mem_gb:g}G"
     print(f"\n{'=' * 60}", flush=True)
     print(f"[batch] doc_id={doc_id}  stage={stage}{gpu_tag}", flush=True)
     print(f"[batch] pdf={pdf}", flush=True)
     print(f"[batch] out={out_dir}", flush=True)
     print(f"{'=' * 60}", flush=True)
-    return subprocess.run(cmd, cwd=str(ROOT), env=env).returncode
+    try:
+        return subprocess.run(cmd, cwd=str(ROOT), env=env, preexec_fn=preexec).returncode
+    finally:
+        if acquired_gid is not None:
+            with _OCR_LOCAL_LOCK:
+                _OCR_LOCAL_INFLIGHT[acquired_gid] = max(
+                    0, int(_OCR_LOCAL_INFLIGHT.get(acquired_gid, 0)) - 1
+                )
 
 
 def parse_gpu_list(spec: str) -> list[int]:
@@ -276,6 +432,103 @@ def parse_gpu_list(spec: str) -> list[int]:
         if part.isdigit():
             ids.append(int(part))
     return ids or [0]
+
+
+_OCR_READY_CACHE: dict[str, bool] = {}
+_OCR_RR = 0
+_OCR_RR_LOCK = threading.Lock()
+_OCR_LOCAL_INFLIGHT: dict[int, int] = {}
+_OCR_LOCAL_LOCK = threading.Lock()
+
+
+def _ocr_service_ready(url: str) -> bool:
+    """探测常驻 OCR /health；结果短缓存，避免每个任务都打一次。"""
+    st = _ocr_service_status(url, use_cache=True)
+    return bool(st.get("ready"))
+
+
+def _ocr_service_status(url: str, *, use_cache: bool = False) -> dict:
+    """读 /health，返回 {ready, busy, inflight}。选闲卡时不要用长缓存。"""
+    import json
+    import urllib.error
+    import urllib.request
+
+    u = url.rstrip("/")
+    if use_cache and u in _OCR_READY_CACHE:
+        return {"ready": _OCR_READY_CACHE[u], "busy": False, "inflight": 0, "probe_ok": True}
+    # 默认：连不上 = 服务不在（勿注入 HTTP，否则会 Connection refused）
+    out = {"ready": False, "busy": True, "inflight": 10**6, "probe_ok": False}
+    try:
+        with urllib.request.urlopen(u + "/health", timeout=0.35) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                out = {
+                    "ready": bool(data.get("ready") or data.get("ok")),
+                    "busy": bool(data.get("busy", False)),
+                    "inflight": int(data.get("inflight") or 0),
+                    "probe_ok": True,
+                }
+    except TimeoutError:
+        # busy 时 health 常因 GIL 超时：仍视为服务在，但很忙
+        out = {"ready": True, "busy": True, "inflight": 10**5, "probe_ok": False}
+    except urllib.error.URLError as e:
+        reason = str(getattr(e, "reason", e)).lower()
+        if "timed out" in reason or "timeout" in reason:
+            out = {"ready": True, "busy": True, "inflight": 10**5, "probe_ok": False}
+        # connection refused / reset → 保持 ready=False
+    except Exception:
+        pass
+    if out.get("probe_ok"):
+        _OCR_READY_CACHE[u] = bool(out.get("ready"))
+    return out
+
+
+def pick_ocr_endpoint(gpu_ids: list[int]) -> tuple[int, str]:
+    """按 inflight/busy + 本地在途文档数选卡；平手轮询，避免永远选 GPU0。"""
+    global _OCR_RR
+    base = (os.environ.get("OCR_SERVICE_BASE") or "http://127.0.0.1").rstrip("/")
+    port0 = int(os.environ.get("OCR_SERVICE_PORT0") or 9100)
+    port1 = int(os.environ.get("OCR_SERVICE_PORT1") or 9101)
+    scored: list[tuple[int, int, int, int, str]] = []
+    with _OCR_LOCAL_LOCK:
+        local = {int(g): int(_OCR_LOCAL_INFLIGHT.get(int(g), 0)) for g in gpu_ids}
+    for gid in gpu_ids:
+        gid = int(gid)
+        port = port0 if gid % 2 == 0 else port1
+        url = f"{base}:{port}"
+        st = _ocr_service_status(url, use_cache=False)
+        scored.append((
+            local.get(gid, 0),
+            int(st.get("inflight") or 0),
+            1 if st.get("busy") else 0,
+            gid,
+            url,
+        ))
+    if not scored:
+        gid = int(gpu_ids[0])
+        port = port0 if gid % 2 == 0 else port1
+        return gid, f"{base}:{port}"
+    scored.sort()
+    # 前两名同样闲 → 轮询
+    if len(scored) >= 2 and scored[0][0:3] == scored[1][0:3]:
+        with _OCR_RR_LOCK:
+            _OCR_RR += 1
+            pick = scored[_OCR_RR % len(scored)]
+        return pick[3], pick[4]
+    return scored[0][3], scored[0][4]
+
+
+def _ocr_urls_for_gpus(gpu_ids: list[int]) -> str:
+    base = (os.environ.get("OCR_SERVICE_BASE") or "http://127.0.0.1").rstrip("/")
+    port0 = int(os.environ.get("OCR_SERVICE_PORT0") or 9100)
+    port1 = int(os.environ.get("OCR_SERVICE_PORT1") or 9101)
+    urls = []
+    for gid in gpu_ids:
+        port = port0 if int(gid) % 2 == 0 else port1
+        u = f"{base}:{port}"
+        if u not in urls:
+            urls.append(u)
+    return ",".join(urls)
 
 
 def write_summary(rows: list[dict], path: Path):
@@ -325,6 +578,26 @@ def default_deliver_root(input_dir: Path) -> Path | None:
     return None
 
 
+def _fast_copy_file(src: Path, dst: Path) -> bool:
+    """同盘 hardlink 优先；已存在且大小/mtime 一致则跳过。"""
+    if dst.exists():
+        try:
+            st_s, st_d = src.stat(), dst.stat()
+            if st_s.st_size == st_d.st_size and int(st_s.st_mtime) == int(st_d.st_mtime):
+                return False
+        except OSError:
+            pass
+        dst.unlink(missing_ok=True)
+    try:
+        if src.stat().st_dev == dst.parent.stat().st_dev:
+            os.link(src, dst)
+            return True
+    except OSError:
+        pass
+    shutil.copyfile(src, dst)
+    return True
+
+
 def deliver_md_json(out_dir: Path, pdf: Path, target_parent: Path) -> tuple[Path, list[str]]:
     """把 out_dir 下全部 .md/.json 拷到 target_parent/<PDF同名文件夹>/。"""
     dest = target_parent / pdf.stem
@@ -334,8 +607,10 @@ def deliver_md_json(out_dir: Path, pdf: Path, target_parent: Path) -> tuple[Path
         return dest, copied
     for p in sorted(out_dir.iterdir()):
         if p.is_file() and p.suffix.lower() in {".md", ".json"}:
-            shutil.copy2(p, dest / p.name)
-            copied.append(p.name)
+            if _fast_copy_file(p, dest / p.name):
+                copied.append(p.name)
+            elif (dest / p.name).exists():
+                copied.append(p.name)
     return dest, copied
 
 
@@ -362,10 +637,8 @@ def derive_fail_part_dir(deliver_part_dir: Path) -> Path:
 
 def check_catalog_fields(out_dir: Path) -> tuple[bool, dict, list[str]]:
     """检查入库字段。五字段全缺才算失败；返回 (deliver_ok, data, missing_keys)。"""
-    import importlib
-    import scripts.export_std_catalog as esc
+    from scripts import export_std_catalog as esc
 
-    importlib.reload(esc)
     data = esc.extract_one(out_dir)
     missing = esc.missing_catalog_fields(data)
     return esc.catalog_deliver_ok(data), data, missing
@@ -426,6 +699,8 @@ def export_catalog_xlsx(
             "std_chinesename": data.get("std_chinesename", ""),
             "ccs": data.get("ccs", ""),
             "ics": data.get("ics", ""),
+            "publish_date": data.get("publish_date", ""),
+            "implement_date": data.get("implement_date", ""),
             "drafter": data.get("drafter", ""),
             "missing_fields": data.get("missing_fields", ""),
             "need_review": data.get("need_review", ""),
@@ -478,18 +753,59 @@ def main():
                     help="检查点文件路径（默认写到行标解析工作区/_batch_state/）")
     ap.add_argument("--workers", type=int, default=1,
                     help="并发 worker 数（每个 worker 独立加载 OCR 模型；"
-                         "双 4090 建议先试 2~4；配合 --auto-workers 时为初始值）")
+                         "双 4090(24G) 建议 6~8；配合 --auto-workers 时为初始值）")
     ap.add_argument("--auto-workers", action="store_true",
                     help="按 GPU/内存实时自动调节并发（见 --workers-min/max）")
     ap.add_argument("--workers-min", type=int, default=2,
                     help="自动调节时并发下限（默认 2）")
     ap.add_argument("--workers-max", type=int, default=0,
-                    help="自动调节时并发上限（默认 0=按 GPU 数×6，至少 8）")
+                    help="自动调节时并发上限（默认 0=按 GPU 数×3，至少 6）")
     ap.add_argument("--workers-interval", type=float, default=20.0,
                     help="自动调节采样间隔秒（默认 20）")
+    ap.add_argument("--worker-mem-gb", type=float, default=48.0,
+                    help="单个 worker 地址空间上限 GiB（RLIMIT_AS，默认 48；"
+                         "0=不限制。防止单进程把整机内存吃光）")
     ap.add_argument("--gpus", default="auto",
                     help="使用的 GPU，如 0,1 或 auto（默认自动探测）")
+    ap.add_argument(
+        "--defer-mega",
+        dest="defer_mega",
+        action="store_true",
+        default=True,
+        help="超大扫描件（MediaBox 单边过大）默认延后不跑（默认开启）",
+    )
+    ap.add_argument(
+        "--no-defer-mega",
+        dest="defer_mega",
+        action="store_false",
+        help="关闭超大扫描件延后，全部照常跑",
+    )
+    ap.add_argument(
+        "--mega-side-pt",
+        type=float,
+        default=DEFAULT_MEGA_SIDE_PT,
+        help=f"判定超大扫描的 MediaBox 最长边阈值（pt，默认 {DEFAULT_MEGA_SIDE_PT:g}）",
+    )
+    ap.add_argument(
+        "--include-deferred",
+        action="store_true",
+        help="本轮把检查点里 status=deferred 的超大件纳入处理（专用后跑）",
+    )
+    ap.add_argument(
+        "--deferred-only",
+        action="store_true",
+        help="只处理延后项（隐含 --include-deferred；其余 PDF 跳过调度）",
+    )
+    ap.add_argument(
+        "--backlog-first",
+        action="store_true",
+        help="仅并行交付/收尾已 OCR 完成的积压项，本轮不跑新 OCR；清完后再正常 --resume",
+    )
     args = ap.parse_args()
+
+    if args.deferred_only:
+        args.include_deferred = True
+        args.defer_mega = False  # 本轮就是来跑超大件的
 
     if args.force:
         args.resume = False
@@ -499,7 +815,7 @@ def main():
     workers_min = max(1, int(args.workers_min or 2))
     workers_max = int(args.workers_max or 0)
     if workers_max <= 0:
-        workers_max = max(8, len(gpu_ids) * 6)
+        workers_max = max(6, len(gpu_ids) * 3)
     workers_max = max(workers_min, workers_max)
     if auto_workers:
         workers = max(workers_min, min(workers_max, workers))
@@ -552,12 +868,41 @@ def main():
     state["input_dir"] = str(input_dir.resolve())
     items = state.setdefault("items", {})
 
-    # 兼容旧工作目录：已解析行标文件/_work/<part>
+    # 续跑：崩溃残留的 running/queued → interrupted（decide_action 会按磁盘产物重判，不当成功）
+    if args.resume:
+        n_fix = 0
+        for k, v in list(items.items()):
+            if isinstance(v, dict) and v.get("status") in ("running", "queued"):
+                v = dict(v)
+                v["status"] = "interrupted"
+                prev_msg = str(v.get("message") or "").strip()
+                v["message"] = (prev_msg + "; " if prev_msg else "") + "interrupted_on_resume"
+                v["updated_at"] = datetime.now().isoformat(timespec="seconds")
+                items[k] = v
+                n_fix += 1
+        if n_fix:
+            save_checkpoint(ck_path, state)
+            print(f"[batch] 续跑：已将 {n_fix} 条残留 running/queued 标为 interrupted", flush=True)
+
+    # 兼容旧工作目录：交付根/_work、<行标解析工作区>/_work（切到本地 --output-root 时仍能续跑）
     legacy_work_roots: list[Path] = []
     if deliver_root is not None and deliver_part_dir is not None:
-        old = deliver_root / "_work" / deliver_part_dir.name
-        if old.exists() and old.resolve() != output_root.resolve():
-            legacy_work_roots.append(old)
+        for old in (
+            deliver_root / "_work" / deliver_part_dir.name,
+            default_aux_root(deliver_root) / "_work" / deliver_part_dir.name,
+            # Tra BK 原工作区：交付改到本地时仍可读已 OCR 产物
+            Path("/mnt/tra_bk/行标解析工作区/_work") / deliver_part_dir.name,
+            Path("/mnt/tra_bk/已解析行标文件/_work") / deliver_part_dir.name,
+        ):
+            if old.exists() and old.resolve() != output_root.resolve():
+                if old.resolve() not in {p.resolve() for p in legacy_work_roots}:
+                    legacy_work_roots.append(old)
+    if legacy_work_roots:
+        print(
+            "[batch] 兼容工作目录: "
+            + ", ".join(str(p) for p in legacy_work_roots),
+            flush=True,
+        )
 
     pdfs = list_pdfs(input_dir, recursive=args.recursive)
     if args.limit and args.limit > 0:
@@ -570,8 +915,17 @@ def main():
           f"{'（强制全量）' if args.force else ''}")
     print(f"[batch] 检查点: {ck_path}")
     print(f"[batch] 工作目录: {output_root}")
-    print(f"[batch] workers={workers}  gpus={gpu_ids}"
-          f"{'  auto=[%d..%d] interval=%ss' % (workers_min, workers_max, args.workers_interval) if auto_workers else ''}")
+    mem_tip = f"  worker_mem≤{float(args.worker_mem_gb):g}G" if float(args.worker_mem_gb or 0) > 0 else ""
+    auto_tip = (
+        f"  auto=[{workers_min}..{workers_max}] interval={args.workers_interval}s"
+        if auto_workers else ""
+    )
+    print(f"[batch] workers={workers}  gpus={gpu_ids}{auto_tip}{mem_tip}")
+    idle_pick = (os.environ.get("OCR_HTTP_IDLE_PICK") or "1").strip().lower() not in {
+        "0", "false", "no", "off",
+    }
+    if idle_pick and len(gpu_ids) > 1:
+        print("[batch] OCR 派单: 按服务 inflight/busy 选空闲卡（OCR_HTTP_IDLE_PICK=0 可关）", flush=True)
     print(f"[batch] 成功交付: {deliver_part_dir or '(关闭)'}")
     print(f"[batch] 失败交付: {fail_part_dir or '(关闭)'}")
     if not pdfs:
@@ -579,40 +933,99 @@ def main():
         return 1
 
     rows = []
-    ok = fail = skip = field_fail = 0
+    ok = fail = skip = field_fail = deferred = 0
     catalog_ok_dirs: list[Path] = []
+    deferred_rows: list[dict] = []
+    finalize_jobs: list[dict] = []
     ck_lock = threading.Lock()
+    stats_lock = threading.Lock()
+    _ck_dirty = 0
+    _ck_last_flush = time.monotonic()
+    # 大批次写盘：少刷、锁外序列化，避免 8 路 GIL 互抢
+    CK_FLUSH_EVERY = 80
+    CK_FLUSH_SEC = 20.0
     run_jobs: list[dict] = []
     xlsx_lock = threading.Lock()
     last_xlsx_count = 0
     refresh_every = max(0, int(args.xlsx_refresh_every or 0))
 
+    def _flush_checkpoint(force: bool = False) -> None:
+        """快照在锁内，json 序列化在锁外，避免 worker 卡在写盘。"""
+        nonlocal _ck_dirty, _ck_last_flush
+        snap = None
+        with ck_lock:
+            now = time.monotonic()
+            if not force and _ck_dirty < CK_FLUSH_EVERY and now - _ck_last_flush < CK_FLUSH_SEC:
+                return
+            if _ck_dirty <= 0 and not force:
+                return
+            snap = {
+                "version": state.get("version", 1),
+                "input_dir": state.get("input_dir", ""),
+                "created_at": state.get("created_at", ""),
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+                "items": dict(items),
+            }
+            for k, v in state.items():
+                if k not in snap and k != "items":
+                    snap[k] = v
+            _ck_dirty = 0
+            _ck_last_flush = now
+        if snap is None:
+            return
+        ck_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ck_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(ck_path)
+        with ck_lock:
+            state["updated_at"] = snap["updated_at"]
+
+    def _deliver_dir_ready(path: Path | None) -> bool:
+        return bool(
+            path
+            and path.is_dir()
+            and (
+                (path / "ocr_text.md").exists()
+                or (path / "intermediate.json").exists()
+            )
+        )
+
     xlsx_paths: list[Path] = []
     if args.export_xlsx:
         xlsx_paths = [ROOT / "output" / "标准入库清单.xlsx"]
+        part_tag = deliver_part_dir.name if deliver_part_dir else "batch"
         if aux_root is not None:
-            part_tag = deliver_part_dir.name if deliver_part_dir else "batch"
             xlsx_paths.append(aux_root / f"标准入库清单_{part_tag}.xlsx")
+        # 与既有 part003/004/005 一致：清单也落在「已解析行标文件」根目录，方便在交付目录直接看到
+        if deliver_root is not None:
+            xlsx_paths.append(deliver_root / f"标准入库清单_{part_tag}.xlsx")
 
     def _refresh_xlsx(force: bool = False, label: str = ""):
         nonlocal last_xlsx_count
         if not args.export_xlsx or not xlsx_paths:
             return
+        # --xlsx-refresh-every 0：跳过增量导表。必须先 return，禁止先跑
+        # collect_catalog_ok_dirs（会对每个交付目录 extract_one，3000+ 条约 2 分钟，
+        # 且持 xlsx_lock，会把 finalize 池串行卡死成 ~30/h）。
+        if not force and refresh_every <= 0:
+            return
         with xlsx_lock:
-            dirs = collect_catalog_ok_dirs(deliver_part_dir, catalog_ok_dirs)
-            n = len(dirs)
-            if not force:
-                if refresh_every <= 0:
-                    return
-                if n <= last_xlsx_count:
-                    return
-                gained = n - last_xlsx_count
-                # 每新增 refresh_every 条刷一次（按区间判断，避免全量扫描后长期不刷新）
-                if gained < refresh_every:
-                    if (n // refresh_every) <= (last_xlsx_count // refresh_every):
+            try:
+                dirs = collect_catalog_ok_dirs(deliver_part_dir, catalog_ok_dirs)
+                n = len(dirs)
+                if not force:
+                    if n <= last_xlsx_count:
                         return
-            export_catalog_xlsx(dirs, xlsx_paths, label=label or f"n={n}")
-            last_xlsx_count = n
+                    gained = n - last_xlsx_count
+                    # 每新增 refresh_every 条刷一次（按区间判断，避免全量扫描后长期不刷新）
+                    if gained < refresh_every:
+                        if (n // refresh_every) <= (last_xlsx_count // refresh_every):
+                            return
+                export_catalog_xlsx(dirs, xlsx_paths, label=label or f"n={n}")
+                last_xlsx_count = n
+            except Exception as e:
+                # 导表失败不得拖垮整批（历史上曾因 extract 规则热更新 NameError 中断）
+                print(f"[xlsx][warn] refresh failed ({label or 'n/a'}): {e}", flush=True)
 
     def _try_deliver(out_dir: Path, pdf: Path, target_parent: Path | None, status_label: str) -> tuple[str, str]:
         if target_parent is None:
@@ -670,11 +1083,13 @@ def main():
         return dest, msg, "field_fail", missing
 
     def _save_item(doc_id: str, item: dict, row: dict):
-        nonlocal ok, fail, skip, field_fail
+        nonlocal ok, fail, skip, field_fail, deferred, _ck_dirty
         with ck_lock:
             items[doc_id] = item
             rows.append(row)
-            save_checkpoint(ck_path, state)
+            _ck_dirty += 1
+        # 成功收尾不必每次刷盘；攒一批再写，避免占满 OCR 槽
+        _flush_checkpoint(force=False)
 
     # 第一遍：决定动作；skip 当场处理；需跑的进队列
     for idx, pdf in enumerate(pdfs, 1):
@@ -682,6 +1097,79 @@ def main():
         out_dir = resolve_out_dir(doc_id, output_root, legacy_roots=legacy_work_roots)
         prev = items.get(doc_id) or {}
         ck_status = prev.get("status", "")
+
+        # 超大扫描件延后：未成功且未要求本轮纳入时，只记账不跑
+        mega_info = None
+        if args.defer_mega and not args.include_deferred and ck_status != "ok":
+            mega_info = probe_mega_scan(pdf, side_pt=float(args.mega_side_pt))
+            if mega_info and not mega_info.get("error"):
+                tip = (
+                    f"deferred_mega side≥{args.mega_side_pt:g}pt "
+                    f"(max={mega_info['max_side_pt']}pt pages={mega_info['pages']} "
+                    f"{mega_info['size_mb']}MB)"
+                )
+                print(f"\n[{idx}/{len(pdfs)}] {doc_id} → deferred  {tip}", flush=True)
+                deferred += 1
+                row_def = {
+                    "doc_id": doc_id,
+                    "pdf": str(pdf),
+                    "pages": mega_info["pages"],
+                    "max_side_pt": mega_info["max_side_pt"],
+                    "size_mb": mega_info["size_mb"],
+                    "reason": tip,
+                }
+                deferred_rows.append(row_def)
+                _save_item(doc_id, {
+                    "pdf": str(pdf),
+                    "status": "deferred",
+                    "updated_at": datetime.now().isoformat(timespec="seconds"),
+                    "returncode": None,
+                    "message": tip,
+                    "out_dir": str(out_dir),
+                    "mega": mega_info,
+                }, {
+                    "doc_id": doc_id, "pdf": str(pdf), "status": "deferred",
+                    "action": "deferred", "returncode": None,
+                    "out_dir": str(out_dir), "deliver_dir": "", "message": tip,
+                })
+                continue
+
+        # 已标记 deferred、本轮仍不纳入 → 保持延后
+        if ck_status == "deferred" and not args.include_deferred:
+            tip = str(prev.get("message") or "deferred_mega")
+            print(f"\n[{idx}/{len(pdfs)}] {doc_id} → deferred  (checkpoint) {tip}", flush=True)
+            deferred += 1
+            mega_prev = prev.get("mega") if isinstance(prev.get("mega"), dict) else {}
+            deferred_rows.append({
+                "doc_id": doc_id,
+                "pdf": str(pdf),
+                "pages": mega_prev.get("pages", ""),
+                "max_side_pt": mega_prev.get("max_side_pt", ""),
+                "size_mb": mega_prev.get("size_mb", ""),
+                "reason": tip,
+            })
+            _save_item(doc_id, {
+                **prev,
+                "pdf": str(pdf),
+                "status": "deferred",
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+                "out_dir": str(out_dir),
+            }, {
+                "doc_id": doc_id, "pdf": str(pdf), "status": "deferred",
+                "action": "deferred", "returncode": None,
+                "out_dir": str(out_dir), "deliver_dir": "", "message": tip,
+            })
+            continue
+
+        # 只跑延后项：其它未完成的直接跳过调度
+        if args.deferred_only and ck_status not in ("deferred", "ok"):
+            # 若本身是超大件但尚未记 deferred，仍允许本轮跑
+            mega_info = mega_info or probe_mega_scan(pdf, side_pt=float(args.mega_side_pt))
+            if not (mega_info and not mega_info.get("error")):
+                print(f"\n[{idx}/{len(pdfs)}] {doc_id} → skip_not_deferred", flush=True)
+                skip += 1
+                continue
+
         action = decide_action(
             out_dir, args.stage,
             resume=args.resume, force=args.force,
@@ -690,7 +1178,39 @@ def main():
         print(f"\n[{idx}/{len(pdfs)}] {doc_id} → {action}", flush=True)
 
         if action == "skip":
-            deliver_dir, msg, cat_st, missing = _deliver_by_fields(out_dir, pdf, doc_id, "already_done")
+            # 续跑时：检查点已 ok 且交付目录仍在，不再重复拷到 SMB（否则调度阶段极慢）
+            prev_deliver_s = str(prev.get("deliver_dir") or "").strip()
+            prev_deliver = Path(prev_deliver_s) if prev_deliver_s else None
+            deliver_dest = deliver_part_dir / pdf.stem if deliver_part_dir else None
+            if ck_status == "ok" and _deliver_dir_ready(prev_deliver):
+                deliver_dir = str(prev_deliver)
+                msg = "already_done; deliver_reuse"
+                cat_st = "ok"
+                missing = list(prev.get("missing_fields") or [])
+                print(f"[deliver][reuse] {prev_deliver.name}", flush=True)
+            elif _deliver_dir_ready(deliver_dest):
+                deliver_dir = str(deliver_dest)
+                msg = "already_done; deliver_exists"
+                cat_st = "ok"
+                missing = list(prev.get("missing_fields") or [])
+                print(f"[deliver][reuse] {deliver_dest.name}", flush=True)
+            elif pipeline_done(out_dir, args.stage):
+                # 工作区已跑完但未交付 → 并行收尾，避免调度阶段串行 extract/deliver
+                finalize_jobs.append({
+                    "idx": idx,
+                    "pdf": pdf,
+                    "doc_id": doc_id,
+                    "out_dir": out_dir,
+                    "action": action,
+                    "stage_override": None,
+                    "finalize_only": True,
+                })
+                print(f"[finalize][defer] {doc_id}", flush=True)
+                continue
+            else:
+                deliver_dir, msg, cat_st, missing = _deliver_by_fields(
+                    out_dir, pdf, doc_id, "already_done"
+                )
             if cat_st == "ok":
                 skip += 1
                 status = "skip"
@@ -721,13 +1241,16 @@ def main():
 
         items[doc_id] = {
             "pdf": str(pdf),
-            "status": "running",
+            # 调度入队用 queued；真正开工再改 running，避免崩溃后整批卡在 running
+            "status": "queued",
             "updated_at": datetime.now().isoformat(timespec="seconds"),
             "returncode": None,
             "message": action,
             "out_dir": str(out_dir),
         }
-        save_checkpoint(ck_path, state)
+        with ck_lock:
+            _ck_dirty += 1
+        _flush_checkpoint()
         run_jobs.append({
             "idx": idx,
             "pdf": pdf,
@@ -738,11 +1261,66 @@ def main():
             "gpu_id": gpu_ids[(len(run_jobs)) % len(gpu_ids)],
         })
 
-    # 调度阶段结束后先刷一版（含已 skip 成功项）
-    _refresh_xlsx(force=True, label="after-schedule")
+    # 调度阶段结束后：仅在启用增量刷新时先刷一版；every=0 则留到 final，避免数千条时堵死
+    if refresh_every > 0:
+        _refresh_xlsx(force=True, label="after-schedule")
+    elif args.export_xlsx:
+        print("[xlsx] skip after-schedule（--xlsx-refresh-every 0），收尾再写", flush=True)
+
+    # 超大扫描延后清单（便于单独后跑）
+    if deferred_rows:
+        part_tag = deliver_part_dir.name if deliver_part_dir else "batch"
+        deferred_paths = []
+        deferred_pdf_dir = None
+        if deliver_root is not None:
+            deferred_pdf_dir = derive_deferred_mega_dir(deliver_root)
+            # 只写进统一目录延后处理_超大扫描/，文件名带 part，避免散落在交付根目录
+            deferred_paths.append(deferred_pdf_dir / f"清单_{part_tag}.json")
+        if aux_root is not None:
+            deferred_paths.append(aux_root / f"延后处理_超大扫描_{part_tag}.json")
+        deferred_paths.append(ROOT / "output" / f"延后处理_超大扫描_{part_tag}.json")
+        for dp in deferred_paths:
+            try:
+                write_deferred_manifest(dp, deferred_rows)
+                print(f"[deferred] {len(deferred_rows)} 条 -> {dp}", flush=True)
+                print(f"[deferred] txt -> {dp.with_suffix('.txt')}", flush=True)
+            except OSError as e:
+                print(f"[deferred][warn] 写入失败 {dp}: {e}", flush=True)
+        if deferred_pdf_dir is not None:
+            n_cp = stage_deferred_pdfs(deferred_rows, deferred_pdf_dir)
+            print(
+                f"[deferred] PDF 已放入 {deferred_pdf_dir}（{len(n_cp)}/{len(deferred_rows)}）",
+                flush=True,
+            )
+
+    def _mark_running(doc_id: str):
+        """仅更新内存状态；不立刻刷盘，避免开工瞬间 8 路抢写 checkpoint。"""
+        nonlocal _ck_dirty
+        with ck_lock:
+            cur = items.get(doc_id) or {}
+            cur = dict(cur)
+            cur["status"] = "running"
+            cur["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            items[doc_id] = cur
+            _ck_dirty += 1
+
+    def _note_ok(src: Path) -> None:
+        nonlocal ok
+        with stats_lock:
+            ok += 1
+            catalog_ok_dirs.append(src)
+        # refresh_every=0 时 _refresh_xlsx 会立刻 return；此处仍调用以保持接口一致
+        if refresh_every > 0:
+            _refresh_xlsx(label="incremental")
+
+    def _note_fail(*, field: bool = False) -> None:
+        nonlocal fail, field_fail
+        with stats_lock:
+            fail += 1
+            if field:
+                field_fail += 1
 
     def _finalize_run(job: dict, rc: int, err: Exception | None):
-        nonlocal ok, fail, field_fail
         pdf = job["pdf"]
         doc_id = job["doc_id"]
         out_dir = job["out_dir"]
@@ -751,9 +1329,10 @@ def main():
         deliver_dir = ""
         missing: list[str] = []
         msg = ""
+        fast = bool(job.get("finalize_only"))
 
         if err is not None:
-            fail += 1
+            _note_fail()
             if fail_part_dir is not None and out_dir.exists():
                 deliver_dir, _ = _try_deliver(out_dir, pdf, fail_part_dir, f"pipeline_error:{err}")
             _save_item(doc_id, {
@@ -767,34 +1346,42 @@ def main():
             })
             return
 
-        if rc == 0 and pipeline_done(out_dir, args.stage if not stage_override else "all"):
-            deliver_dir, msg, cat_st, missing = _deliver_by_fields(out_dir, pdf, doc_id, "")
-            if cat_st == "ok":
-                ok += 1
-                status = "ok"
-                src = out_dir if (out_dir / "ocr_text.md").exists() else Path(deliver_dir or out_dir)
-                catalog_ok_dirs.append(src)
-                _refresh_xlsx(label="incremental")
-            elif cat_st == "field_fail":
-                field_fail += 1
-                fail += 1
-                status = "field_fail"
-                rc = 1
+        stage = args.stage if not stage_override else "all"
+        if rc == 0 and pipeline_done(out_dir, stage):
+            # 统一快速交付：跳过逐条 extract_one（字段留到收尾 --export-xlsx 统一抽）
+            if deliver_part_dir is not None:
+                tip = "finalize_only" if fast else "fast_deliver"
+                deliver_dir, msg = _try_deliver(out_dir, pdf, deliver_part_dir, tip)
+                status = "ok" if deliver_dir else "fail"
+                if deliver_dir:
+                    src = out_dir if (out_dir / "ocr_text.md").exists() else Path(deliver_dir)
+                    _note_ok(src)
+                else:
+                    _note_fail()
+                    rc = 1
             else:
-                ok += 1
-                status = "ok"
-                src = out_dir if (out_dir / "ocr_text.md").exists() else Path(deliver_dir or out_dir)
-                catalog_ok_dirs.append(src)
-                _refresh_xlsx(label="incremental")
+                deliver_dir, msg, cat_st, missing = _deliver_by_fields(out_dir, pdf, doc_id, "")
+                if cat_st == "ok":
+                    status = "ok"
+                    src = out_dir if (out_dir / "ocr_text.md").exists() else Path(deliver_dir or out_dir)
+                    _note_ok(src)
+                elif cat_st == "field_fail":
+                    _note_fail(field=True)
+                    status = "field_fail"
+                    rc = 1
+                else:
+                    status = "ok"
+                    src = out_dir if (out_dir / "ocr_text.md").exists() else Path(deliver_dir or out_dir)
+                    _note_ok(src)
         elif rc == 0:
-            fail += 1
+            _note_fail()
             status = "fail"
             msg = "exit=0_but_outputs_incomplete"
             rc = 1
             if fail_part_dir is not None:
                 deliver_dir, msg = _try_deliver(out_dir, pdf, fail_part_dir, msg)
         else:
-            fail += 1
+            _note_fail()
             status = "fail"
             msg = f"exit={rc}"
             if fail_part_dir is not None and out_dir.exists():
@@ -811,18 +1398,43 @@ def main():
             "deliver_dir": deliver_dir, "message": msg,
         })
 
-    if run_jobs:
-        print(f"\n[batch] 待跑任务: {len(run_jobs)}  workers={workers}"
-              f"{' (auto)' if auto_workers else ''}", flush=True)
+    all_jobs = finalize_jobs + run_jobs
+    if args.backlog_first and finalize_jobs:
+        print(
+            f"\n[batch] backlog-first: 仅收尾 {len(finalize_jobs)} 份，"
+            f"暂停 OCR {len(run_jobs)} 份（下轮正常 --resume 再跑）",
+            flush=True,
+        )
+        run_jobs = []
+        all_jobs = finalize_jobs
+    if all_jobs:
+        n_fin = len(finalize_jobs)
+        n_run = len(run_jobs)
+        if args.backlog_first:
+            finalize_workers = min(24, max(16, n_fin))
+        else:
+            finalize_workers = min(16, max(workers * 2, 8, n_fin or 0))
+        print(
+            f"\n[batch] 待跑任务: {len(all_jobs)}  "
+            f"(收尾={n_fin}  OCR={n_run})  "
+            f"workers={workers}  finalize_workers={finalize_workers}"
+            f"{' (auto)' if auto_workers else ''}",
+            flush=True,
+        )
         if workers == 1 and not auto_workers:
-            for job in run_jobs:
+            for job in all_jobs:
                 try:
-                    rc = run_one(
-                        job["pdf"], job["doc_id"], args, job["out_dir"],
-                        stage_override=job["stage_override"],
-                        gpu_id=job["gpu_id"],
-                    )
-                    _finalize_run(job, rc, None)
+                    if job.get("finalize_only"):
+                        _finalize_run(job, 0, None)
+                    else:
+                        _mark_running(job["doc_id"])
+                        rc = run_one(
+                            job["pdf"], job["doc_id"], args, job["out_dir"],
+                            stage_override=job["stage_override"],
+                            gpu_id=job["gpu_id"],
+                            gpu_ids=gpu_ids,
+                        )
+                        _finalize_run(job, rc, None)
                 except Exception as e:
                     print(f"[error] {job['doc_id']}: {e}", flush=True)
                     _finalize_run(job, 1, e)
@@ -856,32 +1468,62 @@ def main():
                     flush=True,
                 )
 
-            def _exec(job: dict):
-                if limiter is not None:
-                    limiter.acquire()
+            def _exec_finalize(job: dict):
                 try:
-                    rc = run_one(
-                        job["pdf"], job["doc_id"], args, job["out_dir"],
-                        stage_override=job["stage_override"],
-                        gpu_id=job["gpu_id"],
-                    )
-                    return job, rc, None
+                    _finalize_run(job, 0, None)
+                    return job, 0, None
+                except Exception as e:
+                    _finalize_run(job, 1, e)
+                    return job, 1, e
+
+            def _exec_ocr_only(job: dict):
+                """只跑 OCR，立刻释放 worker 槽；收尾交给 finalize 池。"""
+                try:
+                    _mark_running(job["doc_id"])
+                    if limiter is not None:
+                        limiter.acquire()
+                    try:
+                        rc = run_one(
+                            job["pdf"], job["doc_id"], args, job["out_dir"],
+                            stage_override=job["stage_override"],
+                            gpu_id=job["gpu_id"],
+                            gpu_ids=gpu_ids,
+                        )
+                        return job, rc, None
+                    finally:
+                        if limiter is not None:
+                            limiter.release()
                 except Exception as e:
                     return job, 1, e
-                finally:
-                    if limiter is not None:
-                        limiter.release()
 
             pool_size = workers_max if auto_workers else workers
-            with ThreadPoolExecutor(max_workers=pool_size) as ex:
-                futs = [ex.submit(_exec, job) for job in run_jobs]
-                for fut in as_completed(futs):
+            # OCR 与收尾分池：OCR 跑完立刻腾槽，避免交付/写 checkpoint 占满 4 路
+            fin_ex = ThreadPoolExecutor(max_workers=finalize_workers)
+            ocr_ex = ThreadPoolExecutor(max_workers=pool_size)
+            try:
+                futs = []
+                futs.extend(fin_ex.submit(_exec_finalize, job) for job in finalize_jobs)
+                ocr_futs = [ocr_ex.submit(_exec_ocr_only, job) for job in run_jobs]
+                for fut in as_completed(ocr_futs):
                     job, rc, err = fut.result()
                     if err is not None:
                         print(f"[error] {job['doc_id']}: {err}", flush=True)
-                    _finalize_run(job, rc, err)
+                    # 收尾异步，不占 OCR worker
+                    futs.append(fin_ex.submit(_finalize_run, job, rc, err))
+                for fut in as_completed(futs):
+                    try:
+                        res = fut.result()
+                        # finalize_only 路径返回 tuple；_finalize_run 返回 None
+                        if isinstance(res, tuple) and len(res) == 3 and res[2] is not None:
+                            print(f"[error] {res[0]['doc_id']}: {res[2]}", flush=True)
+                    except Exception as e:
+                        print(f"[error] finalize: {e}", flush=True)
+            finally:
+                fin_ex.shutdown(wait=True)
+                ocr_ex.shutdown(wait=True)
             if controller is not None:
                 controller.stop()
+        _flush_checkpoint(force=True)
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     if args.summary:
@@ -897,10 +1539,20 @@ def main():
     write_summary(rows, summary_path)
 
     print(f"\n========== 批量完成 ==========")
-    print(f"  成功: {ok}  失败: {fail}（其中缺字段: {field_fail}）  跳过: {skip}  合计: {len(pdfs)}")
+    print(
+        f"  成功: {ok}  失败: {fail}（其中缺字段: {field_fail}）  "
+        f"跳过: {skip}  延后超大件: {deferred}  合计: {len(pdfs)}"
+    )
     print(f"  检查点: {ck_path}")
     print(f"  工作目录: {output_root}")
     print(f"  汇总: {summary_path}")
+    if deferred:
+        print(
+            f"  延后说明: MediaBox 单边≥{args.mega_side_pt:g}pt 的扫描件已跳过；"
+            f"后跑加 --deferred-only 或 --include-deferred"
+        )
+        if deliver_root is not None:
+            print(f"  延后PDF目录: {derive_deferred_mega_dir(deliver_root)}")
     if deliver_part_dir is not None:
         print(f"  成功交付: {deliver_part_dir}")
         print(f"  失败交付: {fail_part_dir}")
@@ -909,6 +1561,7 @@ def main():
         print("\n[batch] 导出入库 Excel（最终）...")
         _refresh_xlsx(force=True, label="final")
 
+    # 延后不算失败
     return 0 if fail == 0 else 1
 
 

@@ -2,7 +2,8 @@
 """从 output/<doc_id>/ocr_text.md（及 intermediate.json）导出标准入库 Excel。
 
 字段顺序（与入库表一致）：
-  id, std_code, std_chinesename, ccs, ics, drafter, need_review, review_note, create_time
+  id, std_code, std_chinesename, ccs, ics, publish_date, implement_date,
+  drafter, need_review, review_note, create_time
 
 用法：
   python scripts/export_std_catalog.py
@@ -37,6 +38,8 @@ FIELD_LABELS = {
     "std_chinesename": "标准中文名称",
     "ccs": "CCS",
     "ics": "ICS",
+    "publish_date": "发布日期",
+    "implement_date": "实施日期",
     "drafter": "起草单位",
 }
 
@@ -46,6 +49,8 @@ COLUMNS = [
     "std_chinesename",
     "ccs",
     "ics",
+    "publish_date",
+    "implement_date",
     "drafter",
     "missing_fields",
     "need_review",
@@ -59,6 +64,8 @@ COLUMN_HEADERS = {
     "std_chinesename": "标准中文名称",
     "ccs": "CCS",
     "ics": "ICS",
+    "publish_date": "发布日期",
+    "implement_date": "实施日期",
     "drafter": "起草单位",
     "missing_fields": "缺失字段",
     "need_review": "需人工复核",
@@ -80,22 +87,130 @@ def catalog_deliver_ok(data: dict) -> bool:
 def format_missing_fields(missing: list[str]) -> str:
     return "、".join(FIELD_LABELS.get(k, k) for k in missing)
 
-# ICS：允许 67.060 / 67-060 / 67 060（封面 OCR 常把点扫成空格）
+
+_DATE_PUB_RE = re.compile(
+    r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)\s*发布"
+)
+_DATE_IMPL_RE = re.compile(
+    r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)\s*实施"
+)
+# 元信息行常见：发布日期：2005-12-12　实施日期：2006-05-01
+_DATE_PUB_LABEL_RE = re.compile(
+    r"发布日期\s*[：:]\s*(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)"
+)
+_DATE_IMPL_LABEL_RE = re.compile(
+    r"实施日期\s*[：:]\s*(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)"
+)
+_DATE_SIMPLE_RE = re.compile(
+    r"(\d{4})\s*[-—./年]\s*(\d{1,2})\s*[-—./月]\s*(\d{1,2})\s*日?"
+)
+# 同行左右两列：2023-11-01 发布 …… 2024-05-01 实施
+_DATE_BOTH_LINE_RE = re.compile(
+    r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)\s*发布"
+    r".{0,40}?"
+    r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)\s*实施"
+)
+# 同行标签式：发布日期：…　实施日期：…
+_DATE_BOTH_LABEL_LINE_RE = re.compile(
+    r"发布日期\s*[：:]\s*(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)"
+    r".{0,40}?"
+    r"实施日期\s*[：:]\s*(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)"
+)
+
+
+def _norm_catalog_date(s: str) -> str:
+    """统一为 YYYY-MM-DD（如 2019-09-29）；非法则返回空。"""
+    s = to_halfwidth_ascii((s or "").strip())
+    # 全角数字 → 半角（to_halfwidth 已处理常见情况；再清空白）
+    s = re.sub(r"\s+", "", s)
+    if not s:
+        return ""
+    m = _DATE_SIMPLE_RE.search(s)
+    if not m:
+        digits = re.sub(r"\D", "", s)
+        if len(digits) == 8 and digits.isdigit():
+            y, mo, d = int(digits[:4]), int(digits[4:6]), int(digits[6:8])
+        else:
+            return ""
+    else:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (1900 <= y <= 2100 and 1 <= mo <= 12 and 1 <= d <= 31):
+        return ""
+    return f"{y:04d}-{mo:02d}-{d:02d}"
+
+
+def _extract_publish_implement_dates(text: str) -> tuple[str, str]:
+    """从封面/正文抽取发布日期、实施日期。"""
+    pub = impl = ""
+    if not text:
+        return pub, impl
+    src = to_halfwidth_ascii(text)
+    # 同行两列优先（日期在前 / 标签在前）
+    m_both = _DATE_BOTH_LINE_RE.search(src) or _DATE_BOTH_LABEL_LINE_RE.search(src)
+    if m_both:
+        pub = _norm_catalog_date(m_both.group(1))
+        impl = _norm_catalog_date(m_both.group(2))
+    if not pub:
+        m = _DATE_PUB_LABEL_RE.search(src) or _DATE_PUB_RE.search(src)
+        if m:
+            pub = _norm_catalog_date(m.group(1))
+    if not impl:
+        m = _DATE_IMPL_LABEL_RE.search(src) or _DATE_IMPL_RE.search(src)
+        if m:
+            impl = _norm_catalog_date(m.group(1))
+    # 同行「YYYY-MM-DD 发布 / YYYY-MM-DD 实施」类弱匹配兜底
+    if not pub or not impl:
+        for line in src.splitlines():
+            if len(line) > 160:
+                continue
+            if (not pub) and "发布" in line:
+                dm = (
+                    _DATE_PUB_LABEL_RE.search(line)
+                    or re.search(
+                        r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)\s*发布",
+                        line,
+                    )
+                    or _DATE_SIMPLE_RE.search(line)
+                )
+                if dm:
+                    pub = _norm_catalog_date(dm.group(1) if dm.lastindex else dm.group(0))
+            if (not impl) and "实施" in line:
+                dm = (
+                    _DATE_IMPL_LABEL_RE.search(line)
+                    or re.search(
+                        r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)\s*实施",
+                        line,
+                    )
+                )
+                if dm:
+                    impl = _norm_catalog_date(dm.group(1))
+            if pub and impl:
+                break
+    return pub, impl
+
+# ICS：允许 67.060 / 67-060 / 67_060 / 67 060（封面 OCR 常把点扫成空格/下划线）
 _ICS_RE = re.compile(
-    r"ICS\s*[：:]?\s*(\d{2})\s*[.\-．—\s]+\s*(\d{2,3})(?:\s*[.\-．—]\s*(\d{1,3}))?",
+    r"ICS\s*[：:]?\s*(\d{2})\s*[.\-_．—\s]+\s*(\d{2,3})(?:\s*[.\-_．—]\s*(\d{1,3}))?",
     re.I,
 )
 # 无 ICS 前缀时的弱匹配；需避开「2026-07-21」日期
-_ICS_NUM_ONLY_RE = re.compile(r"(?<!\d)(\d{2}[.\-．—]\d{2,3}(?:\.\d{1,3})?)(?!\d)")
-_CCS_RE = re.compile(r"CCS\s*([A-Z])\s*(\d{1,3})", re.I)
-_CCS_COMPACT_RE = re.compile(r"CCS([A-Z])\s*(\d{1,3})", re.I)
-# 轻工/报批稿封面常见写「分类号：X10」或「分类号Y41」（可无冒号/空格）
-_CCS_FENLEI_RE = re.compile(r"分类号\s*[：:]?\s*([A-Z])\s*(\d{1,3})", re.I)
-# 封面常见：ICS 下一行直接写分类号，无 CCS/分类号字样，如 "E 14" / "Y 58" / "Y58"
-_CCS_PAIR_RE = re.compile(r"^([A-Z])\s*(\d{1,3})$", re.I)
+_ICS_NUM_ONLY_RE = re.compile(r"(?<!\d)(\d{2}[.\-_．—]\d{2,3}(?:[.\-_．—]\d{1,3})?)(?!\d)")
+_CCS_RE = re.compile(r"CCS\s*[：:]?\s*([A-Z])\s*(\d{1,3}(?:\s*[/\-–—]\s*\d{1,3})?)", re.I)
+_CCS_COMPACT_RE = re.compile(r"CCS([A-Z])\s*(\d{1,3}(?:\s*[/\-–—]\s*\d{1,3})?)", re.I)
+# 轻工/报批稿封面常见写「分类号：X10」或「分类号Y41」（可无冒号/空格）；亦见 L95/99 范围号
+_CCS_FENLEI_RE = re.compile(
+    r"分类号\s*[：:]?\s*([A-Z])\s*(\d{1,3}(?:\s*[/\-–—]\s*\d{1,3})?)",
+    re.I,
+)
+# 封面常见：ICS 下一行直接写分类号，无 CCS/分类号字样，如 "E 14" / "Y58" / "L95/99"
+_CCS_PAIR_RE = re.compile(
+    r"^([A-Z])\s*(\d{1,3}(?:\s*[/\-–—]\s*\d{1,3})?)$",
+    re.I,
+)
 # 紧邻匹配（无噪声插入时）；中间可夹水印时走 _extract_ccs_after_ics
 _CCS_BARE_RE = re.compile(
-    r"ICS\s*\d{2}(?:[.\-．—\s]+\d{2,3})+\s*[\n\r]+([A-Z])\s*(\d{1,3})\b",
+    r"ICS\s*\d{2}(?:[.\-_．—\s]+\d{2,3})+\s*[\n\r]+"
+    r"([A-Z])\s*(\d{1,3}(?:\s*[/\-–—]\s*\d{1,3})?)(?!\d)",
     re.I,
 )
 # ICS 与无标签 CCS 之间常见的水印/残片行
@@ -110,17 +225,60 @@ _CCS_SKIP_LINE_RE = re.compile(
     re.I,
 )
 # 前言/报批稿常见标签变体：「起草单位」「起草的单位」「参加起草单位有：」等
-_DOC_REF = r"本(?:文件|部分|标准)"
-_DRAFTER_MAIN_LABEL = rf"{_DOC_REF}(?:主要|负责)?起草(?:的)?单位(?:有)?"
-_DRAFTER_JOIN_LABEL = rf"{_DOC_REF}参加起草(?:的)?单位(?:有)?"
-# 本文件/本部分/本标准 + 可选「主要/负责」起草单位
-# 终止于起草人/参加起草/首次发布/章节标题等；不要用「$」吞掉全文
+# 工程规范常见：「本规范主编单位」「本规范参编单位」——分别视作主/参加，合并进起草单位
+# 亦见裸标签「主编单位：」「参 编 单 位 ：」多行名单（无「本规范」前缀、标签内空格）
+# OCR 常丢「本」：标准起草单位；或「第一法起草单位」「起草负责单位」；
+# 分隔符 ：:，,；; 可选——兼容「本文件起草单位中华人民共和国乌鲁木齐海关、…」粘连写法
+_DOC_REF = r"(?:本)?(?:文件|部分|标准|规范|规程)"
+_DRAFTER_METHOD = r"(?:第[一二三四五六七八九十百\d]+法|方法[一二三四五六七八九十百\d]+)?"
+_DRAFTER_SEP = r"[：:，,；;]"
+# 有分隔符（允许标签与冒号间空格）；或无分隔符但标签后紧跟汉字/书名号/括号
+_DRAFTER_AFTER_LABEL = rf"(?:\s*{_DRAFTER_SEP}\s*|\s*(?=[\u4e00-\u9fff《（(]))"
+# 带「本规范」前缀，或工程规范裸「主编单位/参编单位/起草单位」
+# 裸「主编单位」勿匹配「以…为主编单位制订」「为主编单位」叙事句
+_BARE_MAIN_UNIT = r"(?<![为以及])(?:主编|编制)(?:单位|部门)(?:有)?(?!\s*的)"
+_BARE_JOIN_UNIT = (
+    r"(?:参编|参加编制|参与编制)单位(?:有)?|"
+    r"参加单位(?:有)?"
+)
+_DRAFTER_MAIN_LABEL = (
+    rf"(?:"
+    rf"{_DOC_REF}(?:的)?{_DRAFTER_METHOD}(?:的)?"
+    rf"(?:"
+    rf"(?:主要|负责|负贵)?起草(?:负责)?(?:的)?单位(?:有)?|"
+    rf"(?:主编|编制)(?:单位|部门)(?:有)?"
+    rf")"
+    rf"|"
+    rf"(?:主要|负责|负贵)?起草(?:负责)?(?:的)?单位(?:有)?|"
+    rf"{_BARE_MAIN_UNIT}"
+    rf")"
+)
+_DRAFTER_JOIN_LABEL = (
+    rf"(?:"
+    rf"{_DOC_REF}(?:的)?{_DRAFTER_METHOD}(?:的)?"
+    rf"(?:"
+    rf"(?:参加|参与)起草(?:的)?单位(?:有)?|"
+    rf"(?:参编|参加编制|参与编制)单位(?:有)?|"
+    rf"参加单位(?:有)?"
+    rf")"
+    rf"|"
+    rf"(?:参加|参与)起草(?:的)?单位(?:有)?|"
+    rf"{_BARE_JOIN_UNIT}"
+    rf")"
+)
+_DRAFTER_ANY_LABEL = rf"(?:{_DRAFTER_MAIN_LABEL}|{_DRAFTER_JOIN_LABEL})"
+_DRAFTER_PERSON_LABEL = (
+    rf"(?:(?:{_DOC_REF}{_DRAFTER_METHOD})?(?:主要)?起草人|"
+    r"主要编写人员|编写人员)"
+)
+# 本文件/本部分/本标准/本规范 + 起草单位或主编单位
+# 终止于起草人/参编/参加起草/首次发布/章节标题等；不要用「$」吞掉全文
 _DRAFTER_RE = re.compile(
-    rf"{_DRAFTER_MAIN_LABEL}[：:]\s*(.+?)"
+    rf"{_DRAFTER_MAIN_LABEL}{_DRAFTER_AFTER_LABEL}(.+?)"
     r"(?="
-    r"本(?:文件|部分|标准)(?:主要)?起草人|"
+    rf"{_DRAFTER_PERSON_LABEL}|"
     rf"{_DRAFTER_JOIN_LABEL}|"
-    r"本(?:文件|部分|标准)首次发布|"
+    rf"{_DOC_REF}首次发布|"
     r"\n#{1,6}\s|"
     r"\n\d+(?:\.\d+)*\s*范围|"
     r"$"
@@ -128,10 +286,10 @@ _DRAFTER_RE = re.compile(
     re.S,
 )
 _DRAFTER_JOIN_RE = re.compile(
-    rf"{_DRAFTER_JOIN_LABEL}[：:]\s*(.+?)"
+    rf"{_DRAFTER_JOIN_LABEL}{_DRAFTER_AFTER_LABEL}(.+?)"
     r"(?="
-    r"本(?:文件|部分|标准)(?:主要)?起草人|"
-    r"本(?:文件|部分|标准)首次发布|"
+    rf"{_DRAFTER_PERSON_LABEL}|"
+    rf"{_DOC_REF}首次发布|"
     r"\n#{1,6}\s|"
     r"\n\d+(?:\.\d+)*\s*范围|"
     r"$"
@@ -140,13 +298,20 @@ _DRAFTER_JOIN_RE = re.compile(
 )
 _DRAFTER_VALUE_STOP_RE = re.compile(
     r"(?:"
-    r"本(?:文件|部分|标准)(?:主要)?起草人|"
-    r"本(?:文件|部分|标准)首次发布|"
-    r"本(?:文件|部分|标准)所代替|"
-    r"本(?:文件|部分|标准)自实施|"
+    rf"{_DRAFTER_PERSON_LABEL}|"
+    rf"{_DOC_REF}首次发布|"
+    rf"{_DOC_REF}所代替|"
+    rf"{_DOC_REF}自实施|"
     r"本标准的历次版本|"
     r"所代替标准的历次|"
     r"历次版本发布|"
+    r"请注意本(?:文件|标准|规范)的?[某基]些内容可能涉及专利|"
+    r"本(?:文件|标准|规范)的发布机构不承担(?:识别)?专利|"
+    r"涉及专利|"
+    # 封面/扉页叙事，勿吞进主编名单
+    r"批准部门|批准单位|施行日期|附加说明|"
+    r"解释单位|解释机构|主持机构|出版[、，]?发行|"
+    r"本(?:标准|规范|文件|规程)(?:解释|主持|出版|批准|审查)|"
     r"#{1,6}\s|"
     r"\d+(?:\.\d+)*\s*范围"
     r")"
@@ -159,8 +324,8 @@ _DRAFTER_ORPHAN_LIST_RE = re.compile(
     r"(?:组织(?:负责)?|负责)起草[。．.\s]*"
     r"([\s\S]{10,2500}?)"
     r"(?="
-    r"本(?:文件|部分|标准)(?:主要)?起草人|"
-    r"本(?:文件|部分|标准)首次发布|"
+    rf"{_DOC_REF}{_DRAFTER_METHOD}(?:主要)?起草人|"
+    rf"{_DOC_REF}首次发布|"
     r"\n#{1,6}\s|"
     r"\d+(?:\.\d+)*\s*范围|"
     r"$"
@@ -168,11 +333,48 @@ _DRAFTER_ORPHAN_LIST_RE = re.compile(
     re.S,
 )
 _ORG_HINT_RE = re.compile(
-    r"(有限公司|股份公司|集团|研究总院|研究院|研究所|大学|学院|中心|"
-    r"总站|分院|工厂|厂|医院|委员会|检验院|检测院|推广站|管理局|总院|"
-    r"工业园|"
-    r"检验检疫局|出入境检验检疫局|质量技术监督局|监督局|海关|"
-    r"协会|学会|联合会|商会|工作室|实验室)"
+    r"(有限责任公司|有限公司|股份公司|集团|研究总院|研究院|研究所|设计院|大学|学院|中心|"
+    r"总站|分院|工厂|厂|医院|委员会|检验院|检测院|监察所|推广站|管理局|总院|"
+    r"工业园|总队|支队|大队|院士工作站|工作站|"
+    # 分支机构：…有限公司通号分公司 / …股份有限公司北京分行
+    r"分公司|分行|办事处|营业部|代表处|分社|"
+    # 含 OCR 残字：检验检验局 / 检物检疫局；厅/局 覆盖建设厅、消防局等
+    r"检验检疫局|检验检验局|检物检疫局|检疫局|"
+    r"出入境检验检疫局|出人境检验检疫局|质量技术监督局|监督局|消防局|海关|"
+    # 水利/防汛等：管理司、总指挥部办公室、出版社、物资处/供应站
+    r"办公室|指挥部|出版社|物资处|供应站|计量办|"
+    r"协会|学会|联合会|商会|工作室|实验室|厅|局|司)"
+)
+# 「…有限公司」后的分支后缀，不可拆成独立单位（可带名单末「等/等单位」）
+_BRANCH_TAIL_RE = re.compile(
+    r"^[\u4e00-\u9fff（(）)\d]{0,20}(?:分公司|分行|分院|办事处|营业部|代表处|分社)"
+    r"(?:等单位|等{1,2})?$"
+)
+# 「本标准/本方法/本技术规范由 A、B 起草。」及多句式：
+# 「本规范由A提出，由B负责起草，由C归口。」— 只取含「起草」的分句。
+# 「本标准的液相色谱法由黑龙江…负责起草」— 方法名夹在「标准的…法」与「由」之间。
+# 名单段不跨逗号/句号，避免把提出/归口单位吞进起草名单。
+# 5536 式：本标准由 A、B 负责起草，C、D 参加/参与起草 — 负责段在前、参加段在后按序合并
+_DRAFTER_JOIN_VERB = r"(?:参加|参与)"
+_DRAFTER_RESP_JOIN_RE = re.compile(
+    rf"本(?:文件|部分|标准|规范|规程)由\s*"
+    r"(.+?)"
+    r"(?:负责|组织)\s*起草"
+    r"\s*[，,；;]\s*"
+    r"(.+?)"
+    rf"{_DRAFTER_JOIN_VERB}\s*起草",
+    re.S,
+)
+_DRAFTER_BY_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"本(?:文件|部分|标准|规范|规程|方法|技术规范)"
+    r"(?:的[^由\n。．]{0,60}?)?由\s*"
+    r"|"
+    r"(?:^|[，,；;])由\s*"
+    r")"
+    r"([^，。．\n]{2,400}?)"
+    r"\s*(?:共同\s*)?(?:(负责|参加|参与|组织)\s*起?\s*草|起草)"
+    r"(?=[，,。．.\s;；]|$)",
 )
 # 整段级噪声
 _OCR_NOISE_RE = re.compile(
@@ -222,6 +424,8 @@ _STD_FROM_NAME_RE = re.compile(
     r"(?:[\-—_](?P<year>\d{4}))?",
     re.I,
 )
+# 仅映射「紧凑带 T/Z」前缀（如 QBT→QB/T）。不要把裸两字母前缀（HB/HG/NY…）
+# 强行加成 /T——源文件名无 /T 时须保持强制标准写法。
 _STD_PREFIX_MAP = {
     "QBT": "QB/T",
     "QCT": "QC/T",
@@ -240,27 +444,17 @@ _STD_PREFIX_MAP = {
     "HJT": "HJ/T",
     "JTT": "JT/T",
     "DLT": "DL/T",
-    "QB": "QB/T",
-    "NB": "NB/T",
-    "QX": "QX/T",
-    "QC": "QC/T",
-    "SJ": "SJ/T",
-    "SB": "SB/T",
-    "YY": "YY/T",
-    "HG": "HG/T",
-    "GB": "GB/T",
-    "SY": "SY/T",
-    "NY": "NY/T",
-    "HJ": "HJ/T",
-    "JT": "JT/T",
-    "DL": "DL/T",
-    "SH": "SH/T",
-    "RB": "RB/T",
 }
 
 
 def _normalize_std_prefix(pre: str) -> str:
-    """把 QBT/SJT/NBZ 等紧凑前缀规范成 QB/T、SJ/T、NB/Z。"""
+    """把 QBT/SJT/NBZ 等紧凑前缀规范成 QB/T、SJ/T、NB/Z。
+
+    规则：
+    - 已含 / 的前缀原样保留（HB/T、NB/Z）
+    - 紧凑 XXT/XXZ → XX/T、XX/Z
+    - 裸两字母前缀（HB、NY、WS…）保持原样，不加 /T
+    """
     p = re.sub(r"[\s_]+", "", (pre or "")).upper()
     if not p:
         return ""
@@ -271,8 +465,6 @@ def _normalize_std_prefix(pre: str) -> str:
     # 通用：XXT → XX/T，XXZ → XX/Z（覆盖未列入白名单的行标前缀）
     if len(p) >= 3 and p[-1] in "TZ" and p[:-1].isalpha():
         return f"{p[:-1]}/{p[-1]}"
-    if len(p) == 2 and p.isalpha():
-        return f"{p}/T"
     return p
 
 _TITLE_NOISE = (
@@ -308,7 +500,23 @@ _TITLE_TEMPLATE_RE = re.compile(
     r"本次修订|"
     r"编辑性修改|"
     r"主要内容包括|"
-    r"除做编辑性"
+    r"除做编辑性|"
+    # 出版信息/水印常被 OCR 成 **标题**（如「标准文本由中国水利水电出版社出版发行。」）
+    r"标准文本由|"
+    r"出版社出版发行|"
+    r"出版发行|"
+    r"防伪标|"
+    r"刮开涂|"
+    r"科学、公正|"
+    r"凡购买我社|"
+    r"缺页、倒页|"
+    r"新华书店|"
+    r"为您提供最及时|"
+    r"电力标准信息|"
+    r"麦田学社|"
+    r"巴巴客免费|"
+    r"中国标网|"
+    r"pdfFactory"
     r")",
     re.I,
 )
@@ -321,6 +529,16 @@ _TITLE_AGENCY_RE = re.compile(
     r"代替\s*[A-Z]{1,5}/?T?[\d.\-—]+"
     r")[\)）]?$"
 )
+
+
+def _looks_like_std_title(compact: str) -> bool:
+    """像标准中文名（含测定/方法等），允许较长、多顿号元素列表。"""
+    return bool(
+        re.search(
+            r"(?:技术|规程|规范|方法|条件|要求|通则|导则|试验|测定|检验|检测|分析|取样|光谱)",
+            compact or "",
+        )
+    )
 
 
 def _is_bad_title(s: str, *, min_cjk: int = 4) -> bool:
@@ -367,19 +585,36 @@ def _is_bad_title(s: str, *, min_cjk: int = 4) -> bool:
     # 误把前言/起草/修订说明段落当标题
     if re.search(r"(?:起草单位|参加起草|提出并归口|主要起草人|本标准由)", compact):
         return True
+    # 目录名残片未剥前缀：SL_106-1996_… / 纯编号串
+    if re.match(
+        r"^[A-Za-z]{1,6}_?\d",
+        compact,
+    ) and re.search(r"\d{4}_", compact):
+        return True
     if re.search(
         r"(?:产品分类按|增加了.+|修改了.+|删除了.+|相比.+版本|本(?:文件|部分|标准)代替)",
         compact,
     ):
         return True
-    if compact.count("、") >= 3 and len(compact) > 40:
+    looks_title = _looks_like_std_title(compact)
+    # 多条仪器校验方法名被粘成一串的目录残片
+    if compact.count("检验方法") >= 3 and compact.count("、") >= 3:
         return True
-    # 章节开篇套话常在 70~90 字，不能只靠 >80
+    if compact.count("校验方法") >= 3 and compact.count("、") >= 3:
+        return True
+    # 元素列表类长名：生铁中硅、铬、锰…的测定… — 不是噪声
+    if compact.count("、") >= 3 and len(compact) > 40 and not looks_title:
+        return True
+    # 章节开篇套话常在 70~90 字，不能只靠长度
     if len(compact) > 60 and re.search(
         r"(?:下列文件|引用文件|适用于本文件|起草单位|主要起草人)", compact
     ):
         return True
-    if len(compact) > 80:
+    # 普通噪声限制 80 字；真实标准名放宽，避免长测定方法名被截断/丢弃
+    if looks_title:
+        if len(compact) > 240:
+            return True
+    elif len(compact) > 80:
         return True
     return False
 
@@ -406,26 +641,30 @@ def _clean_title(s: str, *, min_cjk: int = 4) -> str:
 
 
 def _title_from_name(name: str) -> str:
-    """从目录名/文件名抽中文名：…_F_煤矿… / QBT 1886-2012 自行车 脚蹬 / QBT 1947.3-2012 笙。
+    """从目录名/文件名抽中文名：…_F_煤矿… / QBT 1886-2012 自行车 脚蹬 / SNT 4751-2017 进出口…
 
     文件名标题允许短至 1 个汉字（如「笙」「箫」）。
+    保留源文件名中的空格（如「介电滤波器 第1部分：总规范」），仅把下划线还原为空格。
+    不依赖前缀白名单：任意 2~5 字母（含 SN/T、SNT、SY/T 等）+ 编号 + 可选年份后的尾段即中文名。
     """
     s = (name or "").strip()
     s = re.sub(r"\.pdf$", "", s, flags=re.I)
     m = re.search(r"_F_(.+)$", s)
     if m:
-        return _clean_title(m.group(1).replace("_", " ").strip(), min_cjk=1)
-    # 兼容 QB/T 与 QBT、带空格/下划线的目录名
+        return _clean_title(_norm_space(m.group(1).replace("_", " ")), min_cjk=1)
+    # 与 _STD_FROM_NAME_RE 同前缀规则，再吃掉编号/年份后的分隔符，取中文尾段
     m = re.match(
-        r"^(?:GB/?T?|NB/?T?|NBT|QX/?T?|QXT|YY/?T?|HG/?T?|QB/?T?|QBT|AQ|"
-        r"DB(?:\d+/)?T?|SB/?T?|SBT|NY/?T?|NYT)"
-        r"[\s_\-]*[\d.\-—]+(?:[\-—_]\d{4})?[_\s\-—]+(.+)$",
+        r"^[A-Za-z]{2,5}(?:/?[A-Za-z])?"
+        r"[\s_\-]*"
+        r"\d+(?:\.\d+)*"
+        r"(?:[\-—_]\d{4})?"
+        r"[_\s\-—]+(.+)$",
         s,
         re.I,
     )
     if m:
         tail = re.sub(r"^F_", "", m.group(1).strip(" _-—"))
-        return _clean_title(tail.replace("_", " ").strip(), min_cjk=1)
+        return _clean_title(_norm_space(tail.replace("_", " ")), min_cjk=1)
     return ""
 
 def _pick_cover_title(lines: list[str]) -> str:
@@ -491,12 +730,49 @@ def to_halfwidth_ascii(s: str) -> str:
 
 
 def normalize_catalog_text(s: str) -> str:
-    """通用入库文本：去多余空白 + 英数括号连字符半角化。"""
+    """起草单位等紧凑文本：去掉内部空白 + 英数括号连字符半角化。
+
+    注意：标准中文名称请用 normalize_catalog_title，需保留源文件名中的空格。
+    """
     if not s:
         return ""
-    # 名称内部空格（含 OCR 断行）去掉，避免「保 障中心」
+    # 单位名内部空格（含 OCR 断行）去掉，避免「保 障中心」
     s = re.sub(r"\s+", "", str(s).replace("\u3000", " ").strip())
     return to_halfwidth_ascii(s)
+
+
+def normalize_catalog_title(s: str) -> str:
+    """标准中文名称：保留词间空格；去掉误写入的目录号前缀。
+
+    如 ``SL_106-1996_水库工程管理设计规范`` → ``水库工程管理设计规范``；
+    ``SNT 1738-2014_F_出口食品…`` → ``出口食品…``。
+    """
+    if not s:
+        return ""
+    s = _norm_space(str(s).replace("\u3000", " "))
+    s = to_halfwidth_ascii(s)
+    # SNT 1738-2014_F_标题 / SNT_1738-2014_F_标题
+    s = re.sub(
+        r"^[A-Za-z]{2,5}(?:/?[A-Za-z])?[\s_\-]*\d+(?:\.\d+)*[\-—_]\d{4}_F_",
+        "",
+        s,
+        count=1,
+        flags=re.I,
+    )
+    # SL_106-1996_标题 / QC/T 14-2009 标题 / NBZ_20250-2013_标题
+    s = re.sub(
+        r"^[A-Za-z]{1,6}(?:/?[A-Za-z])?"
+        r"[\s_\-]*"
+        r"\d+(?:\.\d+)*"
+        r"(?:[\-—_]\d{4})?"
+        r"[_\s\-—]+",
+        "",
+        s,
+        count=1,
+        flags=re.I,
+    )
+    s = re.sub(r"^F_", "", s)
+    return _norm_space(s)
 
 
 def normalize_std_code(code: str) -> str:
@@ -551,6 +827,8 @@ def _std_code_from_name(name: str) -> str:
     """从目录名/文件名抽完整标准号（含年份）。"""
     s = re.sub(r"\.pdf$", "", (name or "").strip(), flags=re.I)
     s = re.split(r"_F_", s, maxsplit=1)[0].strip(" _-—")
+    # 源目录偶发「HJ T341-2007」写法，等价于 HJT341 / HJ/T 341
+    s = re.sub(r"^([A-Za-z]{2,5})\s+T[\s_\-]*(\d)", r"\1T\2", s, count=1)
     m = _STD_FROM_NAME_RE.match(s)
     if not m:
         return ""
@@ -590,13 +868,27 @@ def _norm_ccs(letter: str, num: str) -> str:
     num = to_halfwidth_ascii((num or "").strip())
     if not letter or not num:
         return ""
+    # L95/99、L 95-99 → L 95/99
+    num = num.replace("—", "/").replace("–", "/").replace("-", "/")
+    num = re.sub(r"\s*/\s*", "/", num)
+    if "/" in num:
+        parts = [p for p in num.split("/") if p.isdigit()]
+        if len(parts) >= 2:
+            norm_parts = [
+                p.zfill(2) if len(p) <= 2 else p for p in parts[:2]
+            ]
+            return f"{letter} {'/'.join(norm_parts)}"
+    if not num.isdigit():
+        return ""
     return f"{letter} {num.zfill(2) if len(num) <= 2 else num}"
 
 
 def _is_valid_ccs(v: str) -> bool:
-    """CCS 必须含字母+数字，纯数字（如标准号碎片 17）无效。"""
+    """CCS 必须含字母+数字，纯数字（如标准号碎片 17）无效。支持 L 95/99 范围号。"""
     s = to_halfwidth_ascii(_norm_space(v or ""))
-    return bool(re.fullmatch(r"[A-Z]\s*\d{1,3}", s, re.I))
+    return bool(
+        re.fullmatch(r"[A-Z]\s*\d{1,3}(?:\s*/\s*\d{1,3})?", s, re.I)
+    )
 
 
 def _dedupe_ics_list(items: list[str]) -> list[str]:
@@ -611,21 +903,37 @@ def _dedupe_ics_list(items: list[str]) -> list[str]:
 
 
 def _finalize_ics(s: str) -> str:
-    """ICS 输出：去掉前缀残片，只保留完整号（如 29.140.99）。"""
-    parts = [p.strip() for p in re.split(r"[;；]", s or "") if p.strip()]
+    """ICS 输出：去掉前缀残片，只保留点分号（如 77.010；OCR 的 77_010 也规范成点分）。"""
+    s = to_halfwidth_ascii(s or "").replace("_", ".").replace("-", ".")
+    s = re.sub(r"\.+", ".", s)
+    parts = [p.strip(" .") for p in re.split(r"[;；]", s) if p.strip(" .")]
     parts = _dedupe_ics_list(parts)
     return "；".join(parts)
 
 
 def _finalize_ccs(s: str) -> str:
-    """CCS 统一为「K 70」格式：字母 + 空格 + 数字。"""
+    """CCS 统一为「K 70」或范围「L 95/99」格式。多值「；」分隔时逐段规范化，避免整串被判无效清空。"""
     s = to_halfwidth_ascii(_norm_space(s or ""))
-    m = re.fullmatch(r"([A-Z])\s*(\d{1,3})", s, re.I)
+    if not s:
+        return ""
+    if "；" in s or ";" in s:
+        parts = [p.strip() for p in re.split(r"[;；]", s) if p.strip()]
+        out: list[str] = []
+        seen: set[str] = set()
+        for p in parts:
+            v = _finalize_ccs(p)
+            if v and v not in seen:
+                seen.add(v)
+                out.append(v)
+        return "；".join(out)
+    m = re.fullmatch(
+        r"([A-Z])\s*(\d{1,3}(?:\s*[/\-–—]\s*\d{1,3})?)",
+        s,
+        re.I,
+    )
     if not m:
         return s if _is_valid_ccs(s) else ""
-    letter = m.group(1).upper()
-    num = m.group(2)
-    return f"{letter} {num.zfill(2) if len(num) <= 2 else num}"
+    return _norm_ccs(m.group(1), m.group(2))
 
 
 def _uniq_keep_order(items: list[str]) -> list[str]:
@@ -680,41 +988,114 @@ def _ics_context_is_price(text: str, start: int, end: int) -> bool:
     return bool(re.search(r"(?:定价|书号|元|印数|开本|印张)", window))
 
 
+def _ics_context_is_cas(text: str, start: int, end: int) -> bool:
+    """CAS 登记号（如 CAS编号79-06-1）不是 ICS。"""
+    window = (text or "")[max(0, start - 24) : min(len(text or ""), end + 16)]
+    if re.search(r"(?i)\bCAS\b|登记号|编号", window):
+        return True
+    # 79-06-1 / 79—06—1 三段式
+    tail = (text or "")[start : min(len(text or ""), end + 8)]
+    if re.match(r"\d{2}[-—－]\d{2,3}[-—－]\d{1,3}\b", tail):
+        return True
+    return False
+
+
+def _ics_context_is_quantity(text: str, start: int, end: int) -> bool:
+    """纯度/含量/浓度/范围数值不是 ICS（如 99.98%、0.03~12.50）。"""
+    window = (text or "")[max(0, start - 20) : min(len(text or ""), end + 12)]
+    if re.search(
+        r"(?:%|％|含量|纯度|浓度|质量分数|体积分数|检出限|定量限|"
+        r"g/mL|mg/L|μg|ug/|ppm|mol)",
+        window,
+        re.I,
+    ):
+        return True
+    # 紧邻比较符/范围符
+    left = (text or "")[max(0, start - 3) : start]
+    right = (text or "")[end : min(len(text or ""), end + 3)]
+    if re.search(r"[~～\-—–<>≤≥]", left) or re.search(r"[%~～%％]", right):
+        return True
+    return False
+
+
+def _looks_like_purity_ics(v: str) -> bool:
+    """高百分数/异常二级号，更像纯度或量程而非 ICS。"""
+    m = re.fullmatch(r"(\d{2})\.(\d{2})(?:\.(\d{1,3}))?", to_halfwidth_ascii(v or ""))
+    if not m:
+        return False
+    a, b = int(m.group(1)), int(m.group(2))
+    # 真实 ICS 一级多为 01–99 的分类域，但 99.xx 极少见；99.98 基本是纯度
+    if a >= 90 and b >= 50:
+        return True
+    if b >= 90:
+        return True
+    return False
+
+
+def _cover_head_for_weak_ics(text: str) -> str:
+    """弱匹配仅看封面附近，避免正文试剂 CAS/浓度被当成 ICS。"""
+    src = text or ""
+    # 优先截到前言/正文之前
+    m = re.search(r"(?:\n#{1,6}\s*前\s*言|\n前\s*言\b|\n#{1,6}\s*正文|\n1\s*范围\b)", src)
+    head = src[: m.start()] if m else src[:800]
+    # 再限长度
+    return head[:900]
+
+
 def _extract_all_ics(text: str) -> list[str]:
     """提取全部 ICS；优先带 ICS 前缀的匹配，多个用列表返回。"""
     def _norm_ics(v: str) -> str:
         v = to_halfwidth_ascii((v or "").strip())
-        v = v.replace("—", ".").replace("－", ".").replace("-", ".").replace("．", ".")
+        v = (
+            v.replace("—", ".")
+            .replace("－", ".")
+            .replace("-", ".")
+            .replace("_", ".")
+            .replace("．", ".")
+        )
         v = re.sub(r"\s+", ".", v)
         v = re.sub(r"\.+", ".", v).strip(".")
         return v
 
+    def _reject_ctx(src: str, start: int, end: int) -> bool:
+        return (
+            _ics_context_is_price(src, start, end)
+            or _ics_context_is_cas(src, start, end)
+            or _ics_context_is_quantity(src, start, end)
+        )
+
+    def _reject_val(v: str) -> bool:
+        return (
+            not v
+            or _looks_like_date_ics(v)
+            or _looks_like_price_ics(v)
+            or _looks_like_purity_ics(v)
+        )
+
     src = text or ""
     found: list[str] = []
     for m in _ICS_RE.finditer(src):
-        if _ics_context_is_price(src, m.start(), m.end()):
+        if _reject_ctx(src, m.start(), m.end()):
             continue
         found.append(_norm_ics_value(m.group(1), m.group(2), m.group(3)))
-    found = [
-        x for x in _uniq_keep_order(found)
-        if x and not _looks_like_date_ics(x) and not _looks_like_price_ics(x)
-    ]
+    found = [x for x in _uniq_keep_order(found) if not _reject_val(x)]
     if found:
         return _dedupe_ics_list(found)
 
-    # 弱匹配：仅在文首扫无 ICS 标签的数字，避免全文「定价 14.00元」
-    head = src[:1200]
+    # 弱匹配：仅封面附近；封面完全没有 ICS 字样则不做（避免 CAS/纯度/量程误入）
+    head = _cover_head_for_weak_ics(src)
+    if not re.search(r"\bICS\b", head, re.I):
+        return []
     head = re.sub(r"解析：\d{4}-\d{2}-\d{2}T?\S*", " ", head)
     head = re.sub(r"\d{4}-\d{2}-\d{2}", " ", head)
-    # 文首若已是版权页/定价页，不要做弱匹配
     if re.search(r"(?:定价|书号|中国标准出版社出版|印数)", head):
         return []
     weak: list[str] = []
     for m in _ICS_NUM_ONLY_RE.finditer(head):
-        if _ics_context_is_price(head, m.start(), m.end()):
+        if _reject_ctx(head, m.start(), m.end()):
             continue
         cand = _norm_ics(m.group(1))
-        if cand and not _looks_like_date_ics(cand) and not _looks_like_price_ics(cand):
+        if not _reject_val(cand):
             weak.append(cand)
     weak = _uniq_keep_order(weak)
     return _dedupe_ics_list(weak)
@@ -735,7 +1116,7 @@ def _extract_ccs_after_ics(text: str) -> str:
             continue
         # 同行尾部：ICS 97.200.20 Y 58
         m_tail = re.search(
-            r"(?:ICS\s*\d{2}(?:[.\-．—\s]+\d{2,3})+)\s+([A-Z])\s*(\d{1,3})\s*$",
+            r"(?:ICS\s*\d{2}(?:[.\-．—\s]+\d{2,3})+)\s+([A-Z])\s*(\d{1,3}(?:\s*[/\-–—]\s*\d{1,3})?)\s*$",
             line,
             re.I,
         )
@@ -796,13 +1177,29 @@ def _clean_org_name(name: str) -> str:
     t = (name or "").strip()
     if not t:
         return ""
-    # 去掉分段内残留标签
+    # 出入境检验检疫局常见 OCR 残字
+    t = t.replace("出人境", "出入境")
+    t = t.replace("检验检验局", "检验检疫局")
+    t = t.replace("检物检疫局", "检验检疫局")
+    # 「有限责任公司」OCR 成「有限费任/责住/责仟公司」
+    t = re.sub(r"有限[费责][任住仟]公司", "有限责任公司", t)
+    t = t.replace("有限费任公司", "有限责任公司")
+    # 折行：「通号分 公司」「嘉兴分 公司」→「…分公司」
+    t = re.sub(r"(分)\s+(公司|行|院|处)", r"\1\2", t)
+    t = re.sub(r"(有限公司|股份公司|有限责任公司)([\u4e00-\u9fff]{1,12}分)\s*(公司)", r"\1\2\3", t)
+    # 去掉分段内残留标签（起草单位 / 主编单位 / 参编单位）
     t = re.sub(
-        rf"(?:{_DOC_REF})?(?:主要|负责|参加)?起草(?:的)?单位(?:有)?\s*[：:]*\s*",
+        rf"(?:{_DRAFTER_MAIN_LABEL}|{_DRAFTER_JOIN_LABEL})\s*{_DRAFTER_SEP}?\s*",
         "",
         t,
     )
     t = re.sub(r"(?:负责|参加)起草\s*", "", t)
+    # 嵌进单位名的公开稿水印字样
+    t = re.sub(
+        r"(?:信息公开|浏览专用|仅供参考|标准全文公开系统|防伪(?:专用|标识))",
+        "",
+        t,
+    )
     # 句号后若跟拉丁噪声，截断（…有限公司。yov.cn）
     t = re.split(r"[。；;](?=[A-Za-z.])", t, maxsplit=1)[0]
     # 多次剥离嵌入噪声
@@ -833,33 +1230,52 @@ def _clean_org_name(name: str) -> str:
         r"黑龙江|内蒙古|宁夏|新疆|西藏|深圳|广州|杭州|宁波|厦门|青岛|大连|"
         r"沈阳|哈尔滨|西安|成都|武汉|苏州|常州|义乌|烟台|威海|佛山|中山|"
         r"东莞|珠海|全国|中国|国家"
-        r").{1,40}(?:有限公司|股份公司|集团|研究所|研究院|协会|学会|中心|总站|厂)$",
+        r").{1,40}(?:有限责任公司|有限公司|股份公司|集团|研究所|研究院|协会|学会|中心|总站|厂)$",
         t,
     )
     if m_geo and m_geo.start() > 0:
         prefix = t[: m_geo.start()]
-        if "（" not in prefix and "(" not in prefix:
+        # 「中华人民共和国常州…中心」是完整机关名，不能裁掉前缀
+        if (
+            "（" not in prefix
+            and "(" not in prefix
+            and not prefix.startswith("中华人民共和国")
+        ):
             t = m_geo.group(0)
     t = normalize_catalog_text(t)
     # 去掉残留特殊符号
     t = re.sub(r"[∴⋯·•]+", "", t)
     t = t.strip("。；;．，,.·•:_-—–")
+    # 名单末尾「…中心等 / …公司等等 / …分公司等单位」
+    t = re.sub(r"等单位$", "", t)
+    t = re.sub(r"等{1,2}$", "", t)
     # OCR 常见：出入境 → 出人境
     t = t.replace("出人境", "出入境")
     # 正常单位尾缀之后若还粘着残句，截断
     t = re.sub(
-        r"(有限公司|股份公司|集团公司|集团|研究总院|研究院|研究所|协会|学会|"
+        r"(有限责任公司|有限公司|股份公司|集团公司|集团|研究总院|研究院|研究所|协会|学会|"
         r"大学|学院|中心|总站|检验院|检测院|委员会|检验检疫局|厂)"
         r"[。．.;；].*$",
         r"\1",
         t,
     )
-    # 「烟台欣和味达美食品有限公司」：左侧无单位特征时丢掉残片前缀
-    # 勿拆「中华人民共和国…」
+    # 「…和…有限公司」：左侧无单位特征时丢掉残片前缀
+    # 只处理连词「和」，不处理「及」（工业及消费品… 等是单位名一部分）
+    # 勿拆「中华人民共和国…」「北京星和众工…」「住房和城乡建设厅」等
     if "中华人民共和国" not in t and "共和国" not in t:
-        m = re.match(r"^([\u4e00-\u9fff]{2,8})[和及](.+)$", t)
+        m = re.match(r"^([\u4e00-\u9fff]{2,8})和(.+)$", t)
         if m and (not _ORG_HINT_RE.search(m.group(1))) and _ORG_HINT_RE.search(m.group(2)):
-            if not re.search(r"万和|联合|和谐", t):
+            if re.search(
+                r"万和|联合|和谐|兴盛天和|天和|住房和|星和|欣和|"
+                r"^(?:北京|天津|上海|重庆|河北|河南|山东|山西|江苏|浙江|安徽|福建|江西|"
+                r"湖北|湖南|广东|广西|海南|四川|贵州|云南|陕西|甘肃|青海|辽宁|吉林|"
+                r"黑龙江|内蒙古|宁夏|新疆|西藏|深圳|广州|杭州|成都|武汉)",
+                t,
+            ):
+                pass
+            elif re.search(r"(?:厅|局|总队|支队|大队|部|海关|委员会)$", t):
+                pass
+            else:
                 t = m.group(2)
     return t
 
@@ -868,12 +1284,16 @@ def _split_glued_orgs(name: str) -> list[str]:
     """拆开粘连单位：天津津宝…有限公司北京管乐器厂。
 
     仅当尾缀后紧跟新的单位名时才拆；避免把「…集团有限公司」拆断。
+    也不拆「…有限公司通号分公司 / …股份有限公司北京分行」这类分支写法。
     """
     if not name:
         return []
+    # 折行空格先合并，再判断是否分支后缀
+    name = re.sub(r"(分)\s+(公司|行|院|处)", r"\1\2", name)
     suffixes = (
-        "有限公司", "股份公司", "集团公司", "研究所", "研究院",
-        "协会", "学会", "中心", "总站", "厂",
+        "有限责任公司", "有限公司", "股份公司", "集团公司", "研究所", "研究院",
+        "科研院", "科研所", "协会", "学会", "中心", "总站", "管理局", "出版社",
+        "办公室", "厂",
     )
     parts: list[str] = []
     i = 0
@@ -886,7 +1306,27 @@ def _split_glued_orgs(name: str) -> list[str]:
                 continue
             end = j + len(suf)
             rest = name[end:]
-            if rest and re.match(r"[\u4e00-\u9fff]{2,}", rest) and not rest.startswith(("有限", "股份")):
+            if not rest:
+                continue
+            # 分支机构是同一单位名的一部分，不拆
+            if _BRANCH_TAIL_RE.match(rest):
+                continue
+            # 「…集团公司第十三研究所 / 第七二五研究所」是同一单位，不在集团公司后切开
+            if suf in ("集团公司", "集团") and re.match(
+                r"第[一二三四五六七八九十百千零〇\d]+(?:研究所|研究院|设计院)",
+                rest,
+            ):
+                continue
+            # 「…股份有限公司保（中国）有限公司」：下一字可能只有 1 个汉字再接括号
+            if re.match(
+                r"[\u4e00-\u9fff]{1,8}[（(][\u4e00-\u9fffA-Za-z0-9]+[）)].{0,20}"
+                r"(?:有限公司|股份公司|有限责任公司)",
+                rest,
+            ):
+                if cut < 0 or end < cut:
+                    cut = end
+                continue
+            if re.match(r"[\u4e00-\u9fff]{2,}", rest) and not rest.startswith(("有限", "股份")):
                 if cut < 0 or end < cut:
                     cut = end
         if cut > i:
@@ -896,7 +1336,62 @@ def _split_glued_orgs(name: str) -> list[str]:
             parts.append(name[i:])
             break
     parts = [p.strip() for p in parts if p.strip()]
-    return parts if len(parts) > 1 else [name]
+    if len(parts) > 1:
+        return parts
+    # OCR 折行粘连：「江西汉尧富锂科」+「国合通用…股份公司」
+    m = re.match(
+        r"^(.+?(?:锂科|理科|料技|研充|技股))"
+        r"((?:国合|国标|中国|北京|上海|广东|江西|浙江|深圳|湖南|天津|"
+        r"北矿|邦普|天齐|格林|当升|杉杉|华友|万通|中铝)"
+        r"[\u4e00-\u9fff（(].+)$",
+        name,
+    )
+    if m and len(m.group(2)) >= 10:
+        return [m.group(1), m.group(2)]
+    return [name]
+
+
+def _merge_group_institute_parts(parts: list[str]) -> list[str]:
+    """合并被顿号拆开的「集团公司、第N研究所」→「集团公司第N研究所」。
+
+    亦支持同一母公司下连续编号所：
+    「中国电子科技集团公司、第十三研究所、第五十五研究所」
+    →「…第十三研究所、…第五十五研究所」。
+    """
+    bare_re = re.compile(
+        r"^第[一二三四五六七八九十百千零〇\d]+(?:研究所|研究院|设计院)$"
+    )
+    full_re = re.compile(
+        r"^(.+?(?:集团公司|集团))"
+        r"(第[一二三四五六七八九十百千零〇\d]+(?:研究所|研究院|设计院))$"
+    )
+    out: list[str] = []
+    parent = ""
+    for raw in parts:
+        p = (raw or "").strip()
+        if not p:
+            continue
+        if bare_re.fullmatch(p):
+            if out and re.search(r"(?:集团公司|集团)$", out[-1]):
+                out[-1] = out[-1] + p
+                m = full_re.fullmatch(out[-1])
+                if m:
+                    parent = m.group(1)
+            elif parent:
+                out.append(parent + p)
+            else:
+                out.append(p)
+            continue
+        m = full_re.fullmatch(p)
+        if m:
+            parent = m.group(1)
+            out.append(p)
+            continue
+        # 仅在新的「…集团公司」出现时更新母公司；中间夹其他单位仍可供后续「第N所」补全
+        if re.search(r"(?:集团公司|集团)$", p):
+            parent = p
+        out.append(p)
+    return out
 
 
 def _is_valid_org_name(name: str) -> bool:
@@ -917,10 +1412,48 @@ def _is_valid_org_name(name: str) -> bool:
         return False
     # 正文/人名/标签残留
     if re.search(
-        r"(?:本标准|代替标准|自实施|历次版本|起草人|发布情况|代替原|"
-        r"参加起草|负责起草|起草单位|负责组织起草|提出|归口)",
+        r"(?:本标准|本文件|代替标准|自实施|历次版本|起草人|发布情况|代替原|"
+        r"参加起草|负责起草|起草单位|负责组织起草|提出|归口|"
+        r"专利|发布机构不承担|请注意|"
+        r"批准部门|批准单位|施行日期|附加说明|"
+        r"以及经过|田间排水|规格布局|缓冲液|核酸释放|电站厂房|"
+        r"减顺序|调查点|暴雨量|出厂|编写人员|主要编写)",
         name,
     ):
+        return False
+    # 粘进人名/正文：单位后缀后仍拖很长汉字且无第二单位特征
+    if re.search(
+        r"(?:大学|研究所|科研所|管理局)[\u4e00-\u9fff]{4,}(?:罗|叶|张|杨|沈|顾|黄|石)",
+        name,
+    ):
+        return False
+    # 过短残片：「新材料有限公司」「1.技有限公司」
+    if re.match(r"^[\d.．\s]+", name):
+        return False
+    if re.fullmatch(
+        r"(?:新材料|材料|科技|技术|化工|环保|能源|检测|检验)(?:股份)?有限公司",
+        name,
+    ):
+        return False
+    # 裸分支残片：「通号分公司」「上海分公司」（无上级公司主体）
+    if re.fullmatch(
+        r"[\u4e00-\u9fff]{1,10}(?:分公司|分行|分院|办事处|营业部|代表处|分社)",
+        name,
+    ) and not re.search(r"(?:有限|股份|集团|大学|研究院|研究所)", name):
+        return False
+    # 两段单位粘连：「…富锂科国合通用…股份公司」
+    if len(name) >= 18 and len(
+        re.findall(
+            r"(?:国合|国标|江西|广东|北京|上海|浙江|深圳|湖南|天津|瑞士|"
+            r"中铝|天齐|邦普|格林|当升|杉杉|北矿|华友|万通)",
+            name,
+        )
+    ) >= 2:
+        # 「上海地铁…有限公司通号分公司」含上海但只有一家，放行
+        if not re.search(r"(?:有限责任公司|有限公司|股份公司).{0,20}(?:分公司|分行|分院|办事处)", name):
+            return False
+    # 半截折行残片
+    if re.search(r"(?:富锂科|富理科|汉尧富理)$", name):
         return False
     if name in ("中国节能协会", "中国农村能源行业协会", "和农业部农业生态与资源保护总站"):
         return False
@@ -956,46 +1489,360 @@ def _is_valid_org_name(name: str) -> bool:
     return True
 
 
+def _split_drafter_connectors(s: str) -> str:
+    """把「和 / 以及」拆成顿号，丢掉连词本身。
+
+    例：A、B和C → A、B、C；A以及B → A、B。
+    不拆单独的「及」：单位名常含「工业及消费品…」等，拆开会误伤。
+    仅在单位尾缀后、或下一单位以「中华人民共和国/中国…」起头时拆，
+    避免误伤「万和」「联合」等嵌入词。
+    """
+    if not s:
+        return ""
+    # …局/院/所… 和|以及 下一单位（不含单独「及」）
+    s = re.sub(
+        r"(?<=[局院所会心厂站司园馆部委署办校])\s*(?:以及|和)\s*"
+        r"(?=[\u4e00-\u9fff（(])",
+        "、",
+        s,
+    )
+    # …所 和中华人民共和国… / …院以及中国检验…
+    s = re.sub(
+        r"\s*(?:以及|和)\s*(?="
+        r"中华人民共和国|"
+        r"中国(?:检验|兽医|农业|疾病|食品|海关|质量|标准化|科学院)"
+        r")",
+        "、",
+        s,
+    )
+    return s
+
+
+def _company_name_core(name: str) -> str:
+    """去掉地域/公司后缀，留主体字号便于判断是否为不同公司。"""
+    s = name or ""
+    s = re.sub(r"^(?:中国|中华人民共和国)", "", s)
+    s = re.sub(
+        r"^(?:[^省市区县]+?(?:省|自治区|直辖市|市|区|县))",
+        "",
+        s,
+    )
+    s = re.sub(
+        r"(?:有限责任公司|股份有限公司|有限公司|股份公司|集团有限公司|集团)$",
+        "",
+        s,
+    )
+    return s.strip()
+
+
+def _distinct_company_siblings(a: str, b: str) -> bool:
+    """两家完整公司名主体不同（如华鹏玻璃 vs 药用玻璃）→ 不是 OCR 重复。"""
+    if not a or not b or a == b:
+        return False
+    if not (
+        re.search(r"(?:有限|股份)公司$", a)
+        and re.search(r"(?:有限|股份)公司$", b)
+    ):
+        return False
+    ca, cb = _company_name_core(a), _company_name_core(b)
+    if len(ca) < 3 or len(cb) < 3 or ca == cb:
+        return False
+    if ca in cb or cb in ca:
+        return False
+    from difflib import SequenceMatcher
+
+    # 主体差得远（华鹏玻璃 vs 药用玻璃）→ 不同公司；仅 1 字 OCR 错仍走常规去重
+    return SequenceMatcher(None, ca, cb).ratio() < 0.75
+
+
+def _org_similarity(a: str, b: str) -> float:
+    """单位名近似度（用于 OCR 重复行去重）。"""
+    from difflib import SequenceMatcher
+
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    # 同后缀不同主体：黑龙江/吉林出入境检验检疫局、各地海关等，不可当 OCR 重复
+    if _distinct_agency_siblings(a, b):
+        return 0.0
+    # 同行业不同公司（山东华鹏玻璃 vs 山东省药用玻璃）保留两家
+    if _distinct_company_siblings(a, b):
+        return 0.0
+    if a in b or b in a:
+        return 0.92
+    return SequenceMatcher(None, a, b).ratio()
+
+
+_AGENCY_TAIL_RE = re.compile(
+    r"(?:"
+    r"出入境检验检疫局|出人境检验检疫局|检验检疫局|海关|"
+    r"防汛抗旱?(?:总)?指挥部办公室|指挥部办公室|"
+    r"水环境监测中心|环境监测中心|监测中心|研究中心|"
+    r"水利电力厅|水利厅|水利局|质量技术监督局|"
+    r"出入境检验检疫局|供应站|物资处|物资总站|"
+    r"第[一二三四五六七八九十百千零〇\d]+(?:研究所|研究院|设计院)"
+    r")$"
+)
+
+
+def _distinct_agency_siblings(a: str, b: str) -> bool:
+    """两名同以局/海关/办公室/第N研究所等结尾、但主体前缀不同 → 视为不同单位。"""
+    if not a or not b or a == b:
+        return False
+    ma, mb = _AGENCY_TAIL_RE.search(a), _AGENCY_TAIL_RE.search(b)
+    if not ma or not mb:
+        return False
+    # 第十三研究所 vs 第五十五研究所：尾缀字面不同即不同所
+    if ma.group(0) != mb.group(0):
+        if re.match(
+            r"第[一二三四五六七八九十百千零〇\d]+(?:研究所|研究院|设计院)$",
+            ma.group(0),
+        ) and re.match(
+            r"第[一二三四五六七八九十百千零〇\d]+(?:研究所|研究院|设计院)$",
+            mb.group(0),
+        ):
+            return True
+        return False
+    ha, hb = a[: ma.start()], b[: mb.start()]
+    if not ha or not hb:
+        return False
+    # 前缀有明显不同汉字
+    if ha == hb:
+        return False
+    return True
+
+
+def _dedupe_near_orgs(parts: list[str]) -> list[str]:
+    """去掉 OCR 近重复单位（如 汉尧富锂/汉尧富理、研充院/研究院）。保留更完整者。"""
+    def _strip_campus(s: str) -> str:
+        return re.sub(r"[（(][^）)]{1,20}[）)]$", "", s or "")
+
+    def _campus_variants(a: str, b: str) -> bool:
+        # 「中国矿业大学」与「中国矿业大学（北京）」常同文并存，不算 OCR 重复
+        if not a or not b or a == b:
+            return False
+        return _strip_campus(a) == b or _strip_campus(b) == a
+
+    kept: list[str] = []
+    for name in parts:
+        if not name:
+            continue
+        hit = -1
+        for i, old in enumerate(kept):
+            if _campus_variants(name, old):
+                continue
+            if _distinct_agency_siblings(name, old):
+                continue
+            if _org_similarity(name, old) >= 0.78:
+                hit = i
+                break
+        if hit < 0:
+            kept.append(name)
+            continue
+        old = kept[hit]
+
+        def _pick(a: str, b: str) -> str:
+            # 「中天齐锂业…」vs「天齐锂业…」：多出来的 1～2 字前缀多半是 OCR 粘连，留短的
+            if a.endswith(b) and 1 <= len(a) - len(b) <= 2:
+                return b
+            if b.endswith(a) and 1 <= len(b) - len(a) <= 2:
+                return a
+            # 「上海地铁…有限公司」vs「…有限公司通号分公司」：保留带分支的更全名
+            if a.startswith(b) and re.search(r"(?:分公司|分行|分院|办事处)$", a):
+                return a
+            if b.startswith(a) and re.search(r"(?:分公司|分行|分院|办事处)$", b):
+                return b
+            if a in b and len(b) - len(a) <= 4:
+                return b if len(b) > len(a) + 2 else a
+            if b in a and len(a) - len(b) <= 4:
+                return a if len(a) > len(b) + 2 else b
+            # 更长、或含「责任/股份/研究院」更完整者优先
+            def _rank(n: str) -> tuple:
+                return (
+                    len(n),
+                    1 if "责任" in n else 0,
+                    1 if "股份" in n else 0,
+                    1 if "研究院" in n else 0,
+                    1 if re.search(r"(?:分公司|分行)$", n) else 0,
+                )
+
+            return a if _rank(a) >= _rank(b) else b
+
+        kept[hit] = _pick(name, old)
+    return kept
+
+
+def _score_drafter_chunk(raw: str) -> int:
+    """评估一段起草单位原文质量；用于多段 OCR 重复时选最优，避免脏合并。"""
+    if not raw:
+        return -999
+    s = raw.strip()
+    if re.search(r"发布机构不承担|涉及专利|请注意本(?:文件|标准)", s):
+        return -100
+    # 明显截断在半个词 / 水印残片 / OCR 错字
+    if re.search(r"(?:富锂科|富理科|汉尧富理|公司国标)$", s):
+        return -20
+    if re.search(
+        r"成都）有限公司|有限合[、。]|股份有限公司保|公司保（|"
+        r"字化城市|指挥史心|。究院有限公司|"
+        r"邦营凭环|邦普品环|邦中普|器除色请|中金岭有色|天齐理业",
+        s,
+    ):
+        return -40
+    if re.search(r"（有限合(?:[、。]|$)", s) and "有限合伙" not in s:
+        return -25
+    org_n = len(
+        re.findall(
+            r"有限责任公司|有限公司|股份公司|研究院|研究所|大学|学院|中心|总站|厂",
+            s,
+        )
+    )
+    score = org_n * 4 + min(s.count("、"), 12)
+    if re.search(r"(?:公司|院|所|中心|大学|厂|局|合伙）)[。．.]?\s*$", s):
+        score += 5
+    if "（有限合伙）" in s:
+        score += 4
+    # 同等干净时偏完整名单，避免选中仅前两家的残行
+    if org_n >= 8:
+        score += 6
+    elif org_n >= 5:
+        score += 3
+    if len(s) > 40:
+        score += 2
+    return score
+
+
+def _split_space_separated_orgs(s: str) -> str:
+    """把空格分隔的多个完整单位名改成顿号：`A办公室 B总站 C物资处`。"""
+    if not s or not re.search(r"\s", s):
+        return s
+    out: list[str] = []
+    for seg in s.split("、"):
+        seg = seg.strip()
+        if not seg:
+            continue
+        if not re.search(r"\s", seg) or len(_ORG_HINT_RE.findall(seg)) < 2:
+            out.append(seg)
+            continue
+        tokens = [t for t in re.split(r"\s+", seg) if t]
+        buf = tokens[0]
+        for tok in tokens[1:]:
+            if _ORG_HINT_RE.search(buf) and _ORG_HINT_RE.search(tok):
+                out.append(buf)
+                buf = tok
+            else:
+                buf = buf + tok
+        if buf:
+            out.append(buf)
+    return "、".join(out)
+
+
 def normalize_drafter(raw: str, *, org_only: bool = False) -> str:
     """规范起草单位：仅 A、B、C、D（顿号分隔；每项为干净单位名；名称内无空格）。
 
     org_only 保留兼容；默认也会按单位特征过滤，避免人名/噪文进表。
+    支持旧式「本标准由 A、B 和 C 起草」：取中间名单并拆掉和/以及（不拆单独的「及」）。
     """
     if not raw:
         return ""
     s = str(raw).replace("\u3000", " ")
     s = _OCR_NOISE_RE.sub(" ", s)
-    # 去掉误带入的标签前缀（含「主要起草单位」）
+    s = _merge_drafter_body_lines(s)
+    # 整句「本标准由…起草」先抽出中间段
+    m_by = _DRAFTER_BY_CLAUSE_RE.search(s)
+    if m_by:
+        s = m_by.group(1)
+    # 去掉误带入的标签前缀（含「主要起草单位」「主编单位」「参编单位」）
     s = re.sub(
-        rf"^(?:{_DOC_REF})?(?:主要|负责|参加)?起草(?:的)?单位(?:有)?\s*[：:]*\s*",
+        rf"^(?:{_DRAFTER_MAIN_LABEL}|{_DRAFTER_JOIN_LABEL})\s*{_DRAFTER_SEP}?\s*",
         "",
         s.strip(),
     )
     # 正文句式：本标准由…负责起草 / …等单位参加起草
-    s = re.sub(r"^本标准由", "", s)
-    s = re.sub(rf"[：:]?\s*(?:主要|负责|参加)?起草(?:的)?单位(?:有)?\s*[：:]\s*", "、", s)
+    s = re.sub(rf"^本(?:文件|部分|标准|规范|规程|方法|技术规范)由", "", s)
+    s = re.sub(
+        rf"(?:{_DRAFTER_MAIN_LABEL}|{_DRAFTER_JOIN_LABEL}){_DRAFTER_AFTER_LABEL}",
+        "、",
+        s,
+    )
     s = re.sub(r"等单位参加起草.*$", "", s)
-    s = re.sub(r"(?:负责|参加)起草", "、", s)
+    s = re.sub(r"等单位(?=[。．.\s;；]|$)", "", s)
+    s = re.sub(r"(?:负责|参加|组织)起草", "、", s)
+    # 裸尾「起草」（「…吉林出入境检验检疫局起草」）
+    s = re.sub(r"(?:负责|参加|组织)?起草\s*$", "", s)
     # 去掉开头的冒号、破折号等非单位前缀（如 ":A、B" / "：A、B"）
     s = re.sub(r"^[\s:：\-—–_·•]+", "", s)
-    # 若仍混入起草人/正文，硬截断
+    # 若仍混入起草人/正文/专利声明，硬截断
     m_stop = _DRAFTER_VALUE_STOP_RE.search(s)
     if m_stop:
         s = s[: m_stop.start()]
-    # 统一分隔符
+    # 名单末「A、B、C等」——去掉顿号后的裸「等」
+    s = re.sub(r"(?<=[公司院所心厂局站部会校])\s*等{1,2}(?=[、，,。．.\s]|$)", "", s)
+    s = re.sub(r"[、，,]\s*等{1,2}(?=[、，,。．.\s]|$)", "", s)
+    # 统一分隔符；再拆「和/及/以及」
     s = s.replace("，", "、").replace(",", "、").replace("：", "、").replace(":", "、")
-    # 去掉末尾句读
+    s = _split_drafter_connectors(s)
+    # 空格分隔的多单位：「…办公室 江苏省…总站 黄河…物资处」
+    s = _split_space_separated_orgs(s)
+    # OCR 句号后粘连残渣：「…（有限合伙）。究院有限公司」
+    s = re.sub(r"[。．].*$", "", s)
+    # 折行截断的「（有限合」补全
+    s = s.replace("（有限合、", "（有限合伙）、")
+    s = re.sub(r"（有限合(?=、|$)", "（有限合伙）", s)
+    # 常见 OCR 错字（富锂系列）
+    s = s.replace("邦营凭环", "邦普循环").replace("邦普品环", "邦普循环")
+    s = s.replace("邦中普循环", "邦普循环").replace("邦 普循环", "邦普循环")
+    s = s.replace("邦中普", "邦普").replace("器除色请", "盛瀚色谱")
+    s = s.replace("中金岭有色", "中金岭南有色").replace("天齐理业", "天齐锂业")
+    s = s.replace("国安[固利", "国安盟固利").replace("国安［固利", "国安盟固利")
+    s = s.replace("壮放自治", "壮族自治")
+    s = s.replace("抗早总指挥", "抗旱总指挥").replace("抗早指挥", "抗旱指挥")
+    s = s.replace("古林出入境", "吉林出入境").replace("江宁省", "辽宁省")
+    s = re.sub(r"(?<!冻土工)程国家重点实验室", "冻土工程国家重点实验室", s)
+    s = s.replace("冻土工冻土工程国家重点实验室", "冻土工程国家重点实验室")
+    s = s.replace("**", "")
+    # 去掉末尾句读与尾「等」
     s = s.strip().strip("。；;．.")
+    s = re.sub(r"等{1,2}$", "", s)
+  # 折行残片：「烟台」与「长 裕玻璃…」被顿号误切开时合并
+    raw_parts = [p.strip() for p in s.split("、") if p.strip()]
+    merged_parts: list[str] = []
+    i = 0
+    while i < len(raw_parts):
+        cur = raw_parts[i]
+        while i + 1 < len(raw_parts):
+            nxt = raw_parts[i + 1]
+            cur_tail = cur
+            nxt_head = nxt
+            if (
+                not _ORG_TAIL_RE.search(cur_tail)
+                and not _is_valid_org_name(re.sub(r"\s+", "", cur_tail))
+                and re.search(r"^[\u4e00-\u9fff]{1,12}", nxt_head)
+            ):
+                cur = cur + re.sub(r"\s+", "", nxt)
+                i += 1
+                continue
+            break
+        merged_parts.append(cur)
+        i += 1
+
     parts = []
     seen = set()
-    for part in s.split("、"):
+    for part in merged_parts:
         name = part.strip()
         name = re.sub(r"^[\s:：\-—–_·•]+", "", name)
+        name = re.sub(r"\s+", "", name)
+        name = re.sub(r"等{1,2}$", "", name)
+        # 丢掉残余连词碎片
+        if name in ("和", "以及", "等"):
+            continue
         # 先拆粘连，再逐段清洗
         for piece in _split_glued_orgs(name) or [name]:
             cleaned = _clean_org_name(piece)
             if re.search(r"[\u4e00-\u9fff]", cleaned):
                 cleaned = cleaned.replace("(", "（").replace(")", "）")
+            cleaned = cleaned.replace("出人境", "出入境")
             if cleaned == "广东聚腾环保设备有限公司":
                 cleaned = "广东豪腾环保设备有限公司"
             if not _is_valid_org_name(cleaned):
@@ -1004,6 +1851,8 @@ def normalize_drafter(raw: str, *, org_only: bool = False) -> str:
                 continue
             seen.add(cleaned)
             parts.append(cleaned)
+    parts = _merge_group_institute_parts(parts)
+    parts = _dedupe_near_orgs(parts)
     # 起草单位列表过长通常是截断失败；保底截到合理长度
     out = "、".join(parts)
     if len(out) > 800:
@@ -1020,52 +1869,80 @@ def normalize_drafter(raw: str, *, org_only: bool = False) -> str:
 
 
 def _union_drafter_names(*raw_chunks: str) -> str:
-    """合并多段 OCR 碎片中的单位名（去重保序）。"""
-    seen: set[str] = set()
-    merged: list[str] = []
+    """合并多段 OCR 碎片中的单位名（去重保序）。
+
+    多段均为「起草单位」主名单的 OCR 重复时，改选质量最高的一段，
+    避免把残片/错字行并进最终名单。
+    """
+    scored: list[tuple[int, str]] = []
     for raw in raw_chunks:
         if not raw:
             continue
         chunk = re.sub(
             rf"{_DRAFTER_MAIN_LABEL}\s*[：:]*\s*",
-            "",
+            "、",
             str(raw),
         )
         m_stop = _DRAFTER_VALUE_STOP_RE.search(chunk)
         if m_stop:
             chunk = chunk[: m_stop.start()]
+        scored.append((_score_drafter_chunk(chunk), chunk))
+    if not scored:
+        return ""
+    # 若最高分明显高于其他，只取最优段
+    scored.sort(key=lambda x: x[0], reverse=True)
+    best_score, best_chunk = scored[0]
+    if best_score >= 8:
+        near = [c for sc, c in scored if sc >= best_score - 3 and sc >= 6]
+        if len(near) <= 1 or best_score >= (scored[1][0] + 6 if len(scored) > 1 else 0):
+            return normalize_drafter(best_chunk, org_only=True)
+    # 分数接近时再合并，但做近重复去重
+    seen: set[str] = set()
+    merged: list[str] = []
+    for _sc, chunk in sorted(scored, key=lambda x: -x[0]):
         norm = normalize_drafter(chunk, org_only=True)
         for name in norm.split("、"):
             if name and name not in seen:
                 seen.add(name)
                 merged.append(name)
-    return "、".join(merged)
+    return "、".join(_dedupe_near_orgs(merged))
 
 
 def _extract_labeled_drafter_region(blob: str) -> str:
     """有「起草单位」标签时，合并标签段与「组织起草」后残段中的全部单位。"""
     if not blob or not _DRAFTER_LABEL_INNER_RE.search(blob):
         return ""
-    chunks: list[str] = []
+    main_chunks: list[str] = []
+    join_chunks: list[str] = []
     for m in re.finditer(
-        rf"{_DRAFTER_MAIN_LABEL}[：:]([\s\S]*?)"
-        r"(?=本(?:文件|部分|标准)(?:主要)?起草人)",
+        rf"{_DRAFTER_MAIN_LABEL}{_DRAFTER_AFTER_LABEL}([\s\S]*?)"
+        rf"(?={_DRAFTER_PERSON_LABEL}|{_DRAFTER_JOIN_LABEL})",
         blob,
     ):
-        chunks.append(m.group(1))
+        main_chunks.append(m.group(1))
     for m in _DRAFTER_RE.finditer(blob):
-        chunks.append(m.group(1))
+        main_chunks.append(m.group(1))
     m_join = _DRAFTER_JOIN_RE.search(blob)
     if m_join:
-        chunks.append(m_join.group(1))
+        join_chunks.append(m_join.group(1))
+    for m in re.finditer(
+        rf"{_DRAFTER_JOIN_LABEL}{_DRAFTER_AFTER_LABEL}([\s\S]*?)"
+        rf"(?={_DRAFTER_PERSON_LABEL}|"
+        rf"{_DOC_REF}首次发布|"
+        r"\n#{1,6}\s|"
+        r"$)",
+        blob,
+        re.S,
+    ):
+        join_chunks.append(m.group(1))
     for m in re.finditer(
         r"组织(?:负责)?起草[。．.\s]*([\s\S]*?)"
-        r"(?=本(?:文件|部分|标准)(?:主要)?起草人)",
+        rf"(?={_DRAFTER_PERSON_LABEL})",
         blob,
     ):
         orphan = m.group(1).strip()
         if len(re.findall(r"(?:有限公司|股份公司|工业园)", orphan)) >= 2:
-            chunks.append(orphan)
+            main_chunks.append(orphan)
     # OCR 折行残片：以「公司、」开头的续行
     for m in re.finditer(
         r"(?:^|\n)(公司[、，][\s\S]{0,1200}?)(?=\n本标准|\n##|\Z)",
@@ -1073,18 +1950,46 @@ def _extract_labeled_drafter_region(blob: str) -> str:
     ):
         frag = m.group(1)
         if "有限公司" in frag or "工业园" in frag:
-            chunks.append(frag)
+            main_chunks.append(frag)
     if _DRAFTER_LABEL_INNER_RE.search(blob):
         for ln in blob.splitlines():
             t = ln.strip().strip("，,")
             if not t:
                 continue
-            if any(x in t for x in ("提出", "归口", "起草人", "组织起草", "按照GB", "代替")):
+            # 残行：「1 . 技有限公司、…」不采信
+            if re.match(r"^[\d.．\s]+", t) or t.startswith(("技有限", "公司、", "公司，")):
                 continue
-            if "有限公司" in t or "工业园" in t:
-                if "、" in t or t.count("有限公司") >= 2 or t.startswith("公司"):
-                    chunks.append(t)
-    out = _union_drafter_names(*chunks)
+            if any(
+                x in t
+                for x in (
+                    "提出",
+                    "归口",
+                    "起草人",
+                    "组织起草",
+                    "按照GB",
+                    "代替",
+                    "专利",
+                    "发布机构",
+                )
+            ):
+                continue
+            # 仅采信带起草单位标签的行，避免把正文/残页名单并进来
+            if not _DRAFTER_LABEL_INNER_RE.search(t):
+                continue
+            # 参编/参加行归 join 侧处理，勿并进 main 导致高分覆盖主编
+            if re.search(rf"{_DRAFTER_JOIN_LABEL}", t) and not re.search(
+                rf"{_DRAFTER_MAIN_LABEL}", t
+            ):
+                continue
+            if "有限公司" in t or "工业园" in t or "研究院" in t:
+                if "、" in t or t.count("有限公司") >= 2:
+                    main_chunks.append(t)
+    main = _union_drafter_names(*main_chunks) if main_chunks else ""
+    join = _union_drafter_names(*join_chunks) if join_chunks else ""
+    if main and join:
+        out = "、".join(_dedupe_near_orgs(main.split("、") + join.split("、")))
+    else:
+        out = main or join
     if "能热源设备有限公司" in out and re.search(r"广州德", blob):
         out = out.replace("能热源设备有限公司", "广州德能热源设备有限公司")
     return out
@@ -1118,7 +2023,7 @@ def _preface_drafter_region(pref: str) -> str:
         rf"{_DRAFTER_MAIN_LABEL}|{_DRAFTER_JOIN_LABEL}|组织(?:负责)?起草",
         pref,
     )
-    m_end = re.search(r"本(?:文件|部分|标准)(?:主要)?起草人", pref)
+    m_end = re.search(rf"{_DOC_REF}{_DRAFTER_METHOD}(?:主要)?起草人", pref)
     if not m_start:
         return pref
     start = m_start.start()
@@ -1163,6 +2068,7 @@ def assess_drafter_review(text: str, drafter: str) -> tuple[str, str]:
     has_label = bool(
         re.search(rf"{_DRAFTER_MAIN_LABEL}", pref)
         or re.search(rf"{_DRAFTER_JOIN_LABEL}", pref)
+        or _DRAFTER_BY_CLAUSE_RE.search(pref)
     )
     has_org_draft = bool(re.search(r"组织(?:负责)?起草", pref))
     if not has_label:
@@ -1243,12 +2149,247 @@ def _extract_drafter_orphan_list(blob: str) -> str:
     return ""
 
 
+def _clean_resp_join_raw(raw: str) -> str:
+    """5536 式负责/参加起草段：去掉误吞的提出/归口分句，保留单位名单。"""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    chunks = re.split(rf"本(?:文件|部分|标准|规范|规程)由", s)
+    if len(chunks) > 1:
+        s = chunks[-1]
+    s = re.split(r"(?:提出|归口)", s, maxsplit=1)[0]
+    return s.strip(" ，,、\n")
+
+
+def _extract_drafter_by_clause(blob: str) -> str:
+    """旧式「本标准由 A、B 起草」及「本标准的XX法由A负责起草」→ 合并各起草分句单位。
+
+    含「本标准由 A、B 负责起草，C、D 参加起草」：负责段与参加段按出现顺序合并为一份名单。
+    """
+    if not blob:
+        return ""
+
+    def _merge_resp_join(m: re.Match) -> str:
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for raw in (m.group(1), m.group(2)):
+            out = normalize_drafter(_clean_resp_join_raw(raw))
+            for name in out.split("、"):
+                if name and name not in seen:
+                    seen.add(name)
+                    ordered.append(name)
+        return "、".join(ordered)
+
+    best_resp = ""
+    best_n = 0
+    for m in _DRAFTER_RESP_JOIN_RE.finditer(blob):
+        head = _clean_resp_join_raw(m.group(1) or "")[:60]
+        if re.search(r"提出|归口", head) and not _ORG_HINT_RE.search(
+            re.sub(r"\s+", "", head[:24])
+        ):
+            continue
+        merged = _merge_resp_join(m)
+        n = len([p for p in merged.split("、") if p])
+        if n > best_n:
+            best_n = n
+            best_resp = merged
+    if best_resp:
+        return best_resp
+
+    seen: set[str] = set()
+    resp_ordered: list[str] = []
+    join_ordered: list[str] = []
+    for m in _DRAFTER_BY_CLAUSE_RE.finditer(blob):
+        raw = m.group(1).strip()
+        role = (m.group(2) or "").strip()
+        if not role:
+            frag = m.group(0)
+            if re.search(rf"{_DRAFTER_JOIN_VERB}\s*起?\s*草", frag):
+                role = "参加"
+            elif re.search(r"(?:负责|组织)\s*起?\s*草", frag):
+                role = "负责"
+        # 排除误吞的提出/归口分句；方法名残片（「的液相色谱法」整段被当成单位）
+        if re.search(r"(?:提出|归口|代替|按照|规则)", raw):
+            continue
+        if re.search(r"(?:色谱|质谱|滴定|分光|荧光|PCR|免疫)法$", raw):
+            continue
+        # 至少像单位名单（含局/院/所/公司或顿号/和）
+        if not (
+            _ORG_HINT_RE.search(raw)
+            or "、" in raw
+            or re.search(r"(?:以及|和|、)", raw)
+        ):
+            continue
+        out = normalize_drafter(f"本标准由{raw}起草")
+        bucket = join_ordered if role in ("参加", "参与") else resp_ordered
+        for name in out.split("、"):
+            if name and name not in seen:
+                seen.add(name)
+                bucket.append(name)
+    merged = resp_ordered + join_ordered
+    return "、".join(merged)
+
+
+def _fold_spaced_drafter_labels(text: str) -> str:
+    """折叠工程规范标签内空格：「主 编 单 位」→「主编单位」。"""
+    if not text:
+        return text
+    t = text
+    # OCR 常见错字：工章/起章单位、起草羊位/学位/单堂、主虽起草人
+    for _bad, _good in (
+        ("工章单位", "起草单位"),
+        ("起章单位", "起草单位"),
+        ("起草羊位", "起草单位"),
+        ("起草学位", "起草单位"),
+        ("起草单堂", "起草单位"),
+        ("主要起草羊位", "主要起草单位"),
+    ):
+        t = t.replace(_bad, _good)
+    t = re.sub(r"主虽起草人", "主要起草人", t)
+    t = re.sub(r"(?<=[文件部分标准规范])起草单[：:]", "起草单位：", t)
+    t = re.sub(r"主\s*编\s*单\s*位", "主编单位", t)
+    t = re.sub(r"主\s*编\s*部\s*门", "主编部门", t)
+    t = re.sub(r"参\s*编\s*单\s*位", "参编单位", t)
+    t = re.sub(r"参\s*加\s*单\s*位", "参加单位", t)
+    t = re.sub(r"编\s*制\s*单\s*位", "编制单位", t)
+    t = re.sub(r"起\s*草\s*单\s*位", "起草单位", t)
+    t = re.sub(r"起\s*草\s*人", "起草人", t)
+    # OCR 折行：「负责起 草」「参加起 草」
+    t = re.sub(r"负责\s*起\s*草", "负责起草", t)
+    t = re.sub(r"参加\s*起\s*草", "参加起草", t)
+    t = re.sub(r"参与\s*起\s*草", "参与起草", t)
+    t = re.sub(r"组织\s*起\s*草", "组织起草", t)
+    return t
+
+
+_DRAFTER_LINE_CONT_RE = re.compile(
+    r"^(?:有限责任公司|有限公司|股份有限公司|股份公司|"
+    r"研究院|研究所|设计院|研究总院|大学|学院|中心|总院|集团有限公司)"
+)
+_ORG_TAIL_RE = re.compile(
+    r"(?:有限责任公司|股份有限公司|有限公司|股份公司|集团有限公司|集团|"
+    r"研究院|研究所|设计院|研究总院|大学|学院|中心|总院|"
+    r"协会|学会|局|厂|公司|司|队|站|所|院|心)$"
+)
+
+
+def _merge_drafter_body_lines(body: str) -> str:
+    """把折行 OCR 粘回一行：保留顿号，去掉换行与行内多余空格。"""
+    if not body:
+        return ""
+    s = str(body).replace("\u3000", " ")
+    s = re.sub(
+        r"(?<![、，,。．;；])\n\s*(?="
+        r"有限责任公司|有限公司|股份有限公司|股份公司|"
+        r"研究院|研究所|设计院|研究总院|大学|学院|中心|总院|集团有限公司)",
+        "",
+        s,
+    )
+    s = re.sub(r"(?<=[\u4e00-\u9fff])\n\s*(?=[\u4e00-\u9fff])", "", s)
+    return s
+
+
+def _lines_to_drafter_list(body: str) -> str:
+    """多行单位名单折成单行；遇下一标签/起草人停止。
+
+    含顿号的折行名单（如「…烟台\\n长 裕玻璃…」）按换行续写合并，不能把每行当成新单位。
+    无顿号的多行（主编/参编每行一家）仍用顿号连接。
+    """
+    lines: list[str] = []
+    for ln in (body or "").splitlines():
+        x = ln.strip().strip("，,、；;：:")
+        if not x:
+            continue
+        if re.search(
+            r"(?:主编|参编|编制|起草)单位|(?:主要)?起草人|提出并归口|归口单位",
+            x,
+        ) and not (
+            _ORG_HINT_RE.search(x)
+            and not re.match(r"(?:主编|参编|编制|起草)单位", x)
+        ):
+            if re.match(r"(?:主编|参编|编制|起草)单位", x):
+                break
+            if re.search(r"(?:主要)?起草人", x) and not _ORG_HINT_RE.search(x):
+                break
+        x = re.sub(
+            rf"^(?:{_DRAFTER_ANY_LABEL})\s*{_DRAFTER_SEP}?\s*",
+            "",
+            x,
+        ).strip()
+        if not x:
+            continue
+        lines.append(x)
+    if not lines:
+        return ""
+    if any("、" in ln for ln in lines):
+        return _merge_drafter_body_lines("".join(lines))
+    return "、".join(lines)
+
+
+def _fold_multiline_drafter_layout(text: str) -> str:
+    """主编/参编多行名单 → 单行顿号列表，便于标签正则截取。"""
+    t = _fold_spaced_drafter_labels(text)
+    if not t:
+        return t
+    stop = (
+        rf"(?={_DRAFTER_ANY_LABEL}|{_DRAFTER_PERSON_LABEL}|"
+        rf"{_DOC_REF}首次发布|\n#{{1,6}}\s|\Z)"
+    )
+
+    def _repl(m: re.Match) -> str:
+        return m.group(1) + _lines_to_drafter_list(m.group(2))
+
+    t = re.sub(
+        rf"({_DRAFTER_MAIN_LABEL}{_DRAFTER_AFTER_LABEL})([\s\S]*?){stop}",
+        _repl,
+        t,
+        count=1,
+    )
+    t = re.sub(
+        rf"({_DRAFTER_JOIN_LABEL}{_DRAFTER_AFTER_LABEL})([\s\S]*?){stop}",
+        _repl,
+        t,
+        count=1,
+    )
+    return t
+
+
+def _recover_branch_suffixes(drafter: str, text: str) -> str:
+    """若名单里只有「…有限公司」，但原文有「…有限公司通号分 公司」等，补回分支后缀。"""
+    if not drafter or not text:
+        return drafter
+    flat = re.sub(r"\s+", "", text)
+    parts = [p for p in drafter.split("、") if p]
+    out: list[str] = []
+    for p in parts:
+        if re.search(r"(?:分公司|分行|分院|办事处)$", p):
+            out.append(p)
+            continue
+        # 完整前缀匹配
+        m = re.search(re.escape(p) + r"([\u4e00-\u9fff]{1,12}分(?:公司|行|院|处))", flat)
+        if m:
+            out.append(p + m.group(1))
+            continue
+        # OCR 丢首字：「上海地铁…」原文成「海地铁…通号分公司」
+        if len(p) >= 6:
+            m2 = re.search(
+                re.escape(p[1:]) + r"([\u4e00-\u9fff]{1,12}分(?:公司|行|院|处))",
+                flat,
+            )
+            if m2:
+                out.append(p + m2.group(1))
+                continue
+        out.append(p)
+    return "、".join(_dedupe_near_orgs(out))
+
+
 def _extract_drafter(text: str) -> str:
     """只抽「本标准起草单位」等明确标签后的单位名单，不吞后续正文。
 
-    标签行 OCR 丢失时，可采信「负责组织起草」与「主要起草人」之间的单位名单。
+    标签行 OCR 丢失时，可采信「负责组织起草」与「主要起草人」之间的单位名单；
+    再回退「本标准由…起草」旧式句。
     """
-    src = text or ""
+    src = _fold_multiline_drafter_layout(text or "")
     # 优先在「前言」附近找，降低全文误匹配风险
     pref = ""
     m_pref = re.search(r"#{1,6}\s*前言\s*\n([\s\S]{0,4000})", src)
@@ -1259,23 +2400,26 @@ def _extract_drafter(text: str) -> str:
         m_stop = _DRAFTER_VALUE_STOP_RE.search(raw)
         if m_stop:
             raw = raw[: m_stop.start()]
-        raw = re.split(r"。\s*本(?:文件|部分|标准)", raw, maxsplit=1)[0]
-        # OCR 折行后重复出现「本标准起草单位：」
+        raw = re.split(rf"。\s*{_DOC_REF}", raw, maxsplit=1)[0]
+        # OCR 折行后重复出现「本标准起草单位：」「本规范主编单位：」——用顿号隔开，避免「…富锂科」+「国合…」粘连
         raw = re.sub(
-            rf"{_DRAFTER_MAIN_LABEL}\s*[：:]*\s*",
-            "",
+            rf"(?:{_DRAFTER_MAIN_LABEL}|{_DRAFTER_JOIN_LABEL})\s*[：:]*\s*",
+            "、",
             raw,
         )
         return normalize_drafter(raw)
+
+    def _finish(drafter: str) -> str:
+        return _recover_branch_suffixes(drafter, src)
 
     for blob in (pref, src[:12000], src):
         if not blob:
             continue
         labeled = _extract_labeled_drafter_region(blob)
         if labeled:
-            parts = labeled.split("、")
-            if len(parts) >= 2:
-                return labeled
+            parts = [p for p in labeled.split("、") if p.strip()]
+            if parts:
+                return _finish(labeled)
         parts = []
         for m in _DRAFTER_RE.finditer(blob):
             main = _from_match(m.group(1))
@@ -1289,19 +2433,25 @@ def _extract_drafter(text: str) -> str:
         if parts:
             seen = set()
             merged = []
-            for block in sorted(parts, key=len, reverse=True):
+            for block in parts:
                 for name in block.split("、"):
                     if name and name not in seen:
                         seen.add(name)
                         merged.append(name)
             if merged:
-                return "、".join(merged)
+                return _finish("、".join(merged))
+    for blob in (pref, src[:12000], src):
+        if not blob:
+            continue
+        by_clause = _extract_drafter_by_clause(blob)
+        if by_clause:
+            return _finish(by_clause)
     for blob in (pref, src[:12000], src):
         if not blob:
             continue
         orphan = _extract_drafter_orphan_list(blob)
         if orphan:
-            return orphan
+            return _finish(orphan)
     return ""
 
 
@@ -1393,12 +2543,15 @@ def _from_ocr_md(md_path: Path) -> dict:
     ics_list = _extract_all_ics(text)
     ccs = _extract_ccs(text)
     drafter = _extract_drafter(text)
+    publish_date, implement_date = _extract_publish_implement_dates(text)
 
     return {
         "std_code": std_code,
         "std_chinesename": "" if _is_bad_title(title) else title,
         "ccs": ccs,
         "ics": "；".join(ics_list),  # 多个 ICS 全部保留
+        "publish_date": publish_date,
+        "implement_date": implement_date,
         "drafter": drafter,
     }
 
@@ -1431,11 +2584,19 @@ def _from_intermediate(inter_path: Path) -> dict:
 
     drafter = _extract_drafter(blob)
     meta_title = _clean_title(meta.get("title") or "")
+    pub = _norm_catalog_date(meta.get("publish_date") or "")
+    impl = _norm_catalog_date(meta.get("implement_date") or "")
+    if not pub or not impl:
+        p2, i2 = _extract_publish_implement_dates(blob)
+        pub = pub or p2
+        impl = impl or i2
     return {
         "std_code": (meta.get("standard_number") or "").strip(),
         "std_chinesename": meta_title,
         "ccs": ccs,
         "ics": "；".join(ics_list),
+        "publish_date": pub,
+        "implement_date": impl,
         "drafter": drafter,
     }
 
@@ -1448,6 +2609,8 @@ def extract_one(doc_dir: Path) -> dict:
         "std_chinesename": "",
         "ccs": "",
         "ics": "",
+        "publish_date": "",
+        "implement_date": "",
         "drafter": "",
     }
     if md.exists():
@@ -1464,6 +2627,11 @@ def extract_one(doc_dir: Path) -> dict:
                     row[k] = v
                     continue
                 if v and not row.get(k):
+                    row[k] = v
+                continue
+            # 日期：meta 优先（OCR 易把「发布/实施」同行日期搞混）
+            if k in ("publish_date", "implement_date"):
+                if v:
                     row[k] = v
                 continue
             if v and not row.get(k):
@@ -1496,17 +2664,20 @@ def extract_one(doc_dir: Path) -> dict:
     name_code = _std_code_from_name(doc_dir.name)
     row["std_code"] = _prefer_std_code(row.get("std_code") or "", name_code)
 
-    # 统一字符规范：汉字全角保留；英文/数字/括号/连字符半角；名称内无空格
+    # 统一字符规范：汉字全角保留；英文/数字/括号/连字符半角；
+    # 中文名称保留源文件名中的空格（如「介电滤波器 第1部分：总规范」）
     row["std_code"] = normalize_std_code(row.get("std_code", ""))
-    row["std_chinesename"] = normalize_catalog_text(
-        _clean_title(row.get("std_chinesename", "")) or row.get("std_chinesename", "")
+    row["std_chinesename"] = normalize_catalog_title(
+        _clean_title(row.get("std_chinesename", ""), min_cjk=1) or row.get("std_chinesename", "")
     )
-    if _is_bad_title(row.get("std_chinesename") or ""):
-        row["std_chinesename"] = normalize_catalog_text(_title_from_name(doc_dir.name))
+    if _is_bad_title(row.get("std_chinesename") or "", min_cjk=1):
+        row["std_chinesename"] = normalize_catalog_title(_title_from_name(doc_dir.name))
     row["ccs"] = _finalize_ccs(row.get("ccs", ""))
     if row["ccs"] and not _is_valid_ccs(row["ccs"]):
         row["ccs"] = ""
     row["ics"] = _finalize_ics(to_halfwidth_ascii(_norm_space(row.get("ics", "")).replace(" ", "")))
+    row["publish_date"] = _norm_catalog_date(row.get("publish_date", ""))
+    row["implement_date"] = _norm_catalog_date(row.get("implement_date", ""))
     row["drafter"] = normalize_drafter(row.get("drafter", ""))
     need_review, review_note, missing_text = assess_catalog_review(doc_dir, row)
     row["missing_fields"] = missing_text
@@ -1532,7 +2703,11 @@ def discover_docs(output_dir: Path, doc_id: str | None = None) -> list[Path]:
 
 def write_xlsx(rows: list[dict], out_path: Path) -> Path:
     from openpyxl import Workbook
-    from openpyxl.styles import Alignment, Font
+    from openpyxl.styles import Alignment, Font, numbers
+    from openpyxl.utils import get_column_letter
+
+    # 发布/实施日期：直接写入 YYYY-MM-DD 文本（不用公式，预览才能看见）
+    TEXT_DATE_COLS = {"publish_date", "implement_date"}
 
     wb = Workbook()
     ws = wb.active
@@ -1540,11 +2715,30 @@ def write_xlsx(rows: list[dict], out_path: Path) -> Path:
     ws.append([COLUMN_HEADERS.get(c, c) for c in COLUMNS])
     for cell in ws[1]:
         cell.font = Font(bold=True)
+
+    date_col_idx = {i for i, c in enumerate(COLUMNS, 1) if c in TEXT_DATE_COLS}
+    for col_i in date_col_idx:
+        ws.column_dimensions[get_column_letter(col_i)].number_format = numbers.FORMAT_TEXT
+
     for row in rows:
-        ws.append([row.get(c, "") for c in COLUMNS])
-    from openpyxl.utils import get_column_letter
+        r = ws.max_row + 1
+        for i, c in enumerate(COLUMNS, 1):
+            cell = ws.cell(row=r, column=i)
+            v = row.get(c, "")
+            if v is None:
+                v = ""
+            if i in date_col_idx:
+                s = str(v).strip()
+                cell.number_format = numbers.FORMAT_TEXT
+                cell.quotePrefix = True
+                cell.value = s
+                cell.data_type = "s"
+            else:
+                cell.value = v
+
     widths = {
         "id": 12, "std_code": 18, "std_chinesename": 36, "ccs": 12, "ics": 24,
+        "publish_date": 14, "implement_date": 14,
         "drafter": 48, "missing_fields": 24, "need_review": 12, "review_note": 36,
         "create_time": 20,
     }
@@ -1584,6 +2778,8 @@ def main():
             "std_chinesename": data.get("std_chinesename", ""),
             "ccs": data.get("ccs", ""),
             "ics": data.get("ics", ""),
+            "publish_date": data.get("publish_date", ""),
+            "implement_date": data.get("implement_date", ""),
             "drafter": data.get("drafter", ""),
             "missing_fields": data.get("missing_fields", ""),
             "need_review": data.get("need_review", ""),

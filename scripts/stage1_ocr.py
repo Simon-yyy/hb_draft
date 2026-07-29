@@ -17,6 +17,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SKILLS = ROOT / "skills"
 
+try:
+    from corelib.mem_limit import apply_address_space_limit_gb
+    _mem = apply_address_space_limit_gb()
+    if _mem:
+        print(f"[mem-limit] stage1 RLIMIT_AS≤{_mem:g}GiB", flush=True)
+except Exception:
+    pass
+
 
 def run(cmd):
     print(f"\n$ {' '.join(str(c) for c in cmd)}", flush=True)

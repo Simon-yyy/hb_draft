@@ -92,9 +92,63 @@ def wipe_trial_yellow_stamp(img: Image.Image) -> Image.Image:
     return Image.fromarray(out)
 
 
+def wipe_blue_stamp_watermark(img: Image.Image) -> Image.Image:
+    """抹掉浅蓝/青章水印（信息公开、浏览专用等），尽量保留近黑正文。"""
+    rgb = img.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.uint8)
+    r = arr[:, :, 0].astype(np.float32)
+    g = arr[:, :, 1].astype(np.float32)
+    b = arr[:, :, 2].astype(np.float32)
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
+    diff = np.maximum(mx - mn, 1.0)
+    h = np.zeros_like(mx)
+    r_is = mx == r
+    g_is = (~r_is) & (mx == g)
+    b_is = (~r_is) & (~g_is)
+    h[r_is] = (60.0 * ((g - b) / diff)[r_is]) % 360.0
+    h[g_is] = (60.0 * (2.0 + (b - r) / diff))[g_is]
+    h[b_is] = (60.0 * (4.0 + (r - g) / diff))[b_is]
+    s = np.where(mx > 1.0, diff / np.maximum(mx, 1.0), 0.0)
+    v = mx / 255.0
+
+    # 浅蓝/青戳
+    cool = (
+        (h >= 175.0)
+        & (h <= 265.0)
+        & (s >= 0.06)
+        & (s <= 0.55)
+        & (v >= 0.42)
+        & (v <= 0.95)
+        & (b >= g - 5)
+        & (b >= r + 8)
+    )
+    # 灰蓝过渡（低饱和偏蓝）
+    gray_blue = (
+        (h >= 180.0)
+        & (h <= 250.0)
+        & (s >= 0.04)
+        & (s <= 0.18)
+        & (v >= 0.55)
+        & (v <= 0.90)
+        & (b > r + 4)
+        & (b > g)
+    )
+    mask = cool | gray_blue
+    dark_text = (v < 0.28) & (s < 0.18)
+    mask = mask & ~dark_text
+    if not mask.any():
+        return rgb
+    out = arr.copy()
+    out[mask] = (255, 255, 255)
+    return Image.fromarray(out)
+
+
 def suppress_color_watermarks(img: Image.Image) -> Image.Image:
-    """彩色水印抑制入口：粉底网纹 + 黄色试用章。"""
-    return wipe_pink_watermark(wipe_trial_yellow_stamp(img))
+    """彩色水印抑制入口：粉底网纹 + 黄色试用章 + 浅蓝公开戳。"""
+    return wipe_blue_stamp_watermark(
+        wipe_pink_watermark(wipe_trial_yellow_stamp(img))
+    )
 
 
 # ---------------------------- 打分 ----------------------------

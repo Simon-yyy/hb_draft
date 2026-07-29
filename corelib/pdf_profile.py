@@ -22,6 +22,8 @@ def profile_page(page, page_no: int) -> dict:
         "page_width": 595.0,         # PDF 点宽度
         "page_height": 842.0,        # PDF 点高度
         "is_full_page_image": True,  # 唯一大图≈整页 → 典型扫描页
+        "is_inset_scan": False,      # 内容缩在页心（四周大空白）→ 需裁切放大
+        "content_clip": null|[x0,y0,x1,y1],
       }
     """
     # 文字层（born_digital 有真实文字层；扫描件通常为空或为乱码 CID）
@@ -47,6 +49,13 @@ def profile_page(page, page_no: int) -> dict:
         page_width = page_height = 0.0
 
     is_full_page_image = _is_full_page_image(page, image_count, page_width, page_height)
+    inset = detect_inset_content_clip(page, pdf_text_length=pdf_text_length)
+    content_clip = None
+    is_inset_scan = False
+    if inset is not None:
+        is_inset_scan = True
+        content_clip = [round(inset.x0, 1), round(inset.y0, 1),
+                        round(inset.x1, 1), round(inset.y1, 1)]
 
     return {
         "page": page_no,
@@ -55,7 +64,124 @@ def profile_page(page, page_no: int) -> dict:
         "page_width": round(page_width, 1),
         "page_height": round(page_height, 1),
         "is_full_page_image": is_full_page_image,
+        "is_inset_scan": is_inset_scan,
+        "content_clip": content_clip,
     }
+
+
+def detect_inset_content_clip(
+    page,
+    *,
+    pdf_text_length: int | None = None,
+    area_frac_max: float = 0.45,
+    side_frac_max: float = 0.75,
+    pad_pt: float = 12.0,
+):
+    """检测「缩心扫描」：高清图缩在 A4 页心、四周大空白。
+
+    命中则返回应裁切的 fitz.Rect（已加边距并与页相交）；否则 None。
+    可用环境变量 OCR_INSET_CROP=0 关闭。
+    """
+    import os
+
+    enabled = (os.environ.get("OCR_INSET_CROP") or "1").strip().lower() not in {
+        "0", "false", "no", "off",
+    }
+    if not enabled:
+        return None
+
+    try:
+        import fitz
+    except Exception:
+        return None
+
+    try:
+        page_rect = page.rect
+        page_w = float(page_rect.width)
+        page_h = float(page_rect.height)
+    except Exception:
+        return None
+    if page_w <= 1 or page_h <= 1:
+        return None
+
+    if pdf_text_length is None:
+        try:
+            txt = page.get_text("text") or ""
+            pdf_text_length = len("".join(txt.split()))
+        except Exception:
+            pdf_text_length = 0
+    # 有较丰富文字层的 born-digital 不裁
+    if pdf_text_length > 80:
+        return None
+
+    rects = []
+    try:
+        for info in page.get_images(full=True) or []:
+            xref = info[0]
+            try:
+                brs = page.get_image_rects(xref) or []
+            except Exception:
+                brs = []
+            for r in brs:
+                try:
+                    if r.get_area() > 0:
+                        rects.append(fitz.Rect(r))
+                except Exception:
+                    continue
+    except Exception:
+        rects = []
+
+    # 无图时尝试文字块包围盒（少数伪扫描）
+    if not rects:
+        try:
+            blocks = page.get_text("dict").get("blocks") or []
+            for b in blocks:
+                if b.get("type") != 0:
+                    continue
+                bb = b.get("bbox")
+                if not bb:
+                    continue
+                r = fitz.Rect(bb)
+                if r.get_area() > 0:
+                    rects.append(r)
+        except Exception:
+            pass
+    if not rects:
+        return None
+
+    union = fitz.Rect(rects[0])
+    for r in rects[1:]:
+        union |= r
+    union = union & page_rect
+    if union.is_empty or union.width <= 1 or union.height <= 1:
+        return None
+
+    page_area = page_w * page_h
+    area_frac = float(union.get_area()) / page_area
+    w_frac = float(union.width) / page_w
+    h_frac = float(union.height) / page_h
+    if area_frac > area_frac_max:
+        return None
+    if w_frac > side_frac_max or h_frac > side_frac_max:
+        return None
+
+    # 要求明显内缩（至少两边有空白），避免误伤正常窄栏排版
+    left = float(union.x0 - page_rect.x0)
+    right = float(page_rect.x1 - union.x1)
+    top = float(union.y0 - page_rect.y0)
+    bottom = float(page_rect.y1 - union.y1)
+    margin_ok = (left > 30 and right > 30) or (top > 40 and bottom > 40)
+    if not margin_ok:
+        return None
+
+    pad = float(pad_pt)
+    clip = fitz.Rect(
+        union.x0 - pad, union.y0 - pad,
+        union.x1 + pad, union.y1 + pad,
+    ) & page_rect
+    if clip.is_empty or clip.width < 20 or clip.height < 20:
+        return None
+    return clip
 
 
 def _is_full_page_image(page, image_count: int, page_width: float, page_height: float) -> bool:
@@ -93,16 +219,22 @@ def classify_pdf(page_profiles: list) -> str:
     """根据逐页画像判定文档类型。
 
     born_digital：多数页面有有效文字层且非整页图。
-    scanned：多数页面文字层为空且整页图。
+    scanned：多数页面文字层为空且整页图（或缩心扫描）。
     hybrid：两类混合。
     """
     if not page_profiles:
         return "born_digital"
     n = len(page_profiles)
-    scanned_pages = sum(1 for p in page_profiles
-                        if p.get("pdf_text_length", 0) == 0 and p.get("is_full_page_image"))
+    scanned_pages = sum(
+        1 for p in page_profiles
+        if p.get("pdf_text_length", 0) == 0 and (
+            p.get("is_full_page_image") or p.get("is_inset_scan")
+        )
+    )
     digital_pages = sum(1 for p in page_profiles
-                        if p.get("pdf_text_length", 0) > 50 and not p.get("is_full_page_image"))
+                        if p.get("pdf_text_length", 0) > 50
+                        and not p.get("is_full_page_image")
+                        and not p.get("is_inset_scan"))
     scan_ratio = scanned_pages / n
     digital_ratio = digital_pages / n
     if scan_ratio >= 0.6:
