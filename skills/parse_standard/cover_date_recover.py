@@ -57,6 +57,62 @@ def _extract_dates(text: str) -> tuple[str, str]:
     return _extract_publish_implement_dates(text or "")
 
 
+def _impl_date_fuzzy(text: str, publish_date: str = "") -> str:
+    """水印干扰时「实施」常被识成实牌/实旅/实…；取异于发布日的另一个日期。"""
+    if not text:
+        return ""
+    try:
+        from scripts.export_std_catalog import _norm_catalog_date
+    except ImportError:
+        def _norm_catalog_date(s: str) -> str:
+            m = re.search(
+                r"(\d{4})\s*[-—./年]\s*(\d{1,2})\s*[-—./月]\s*(\d{1,2})",
+                s or "",
+            )
+            if not m:
+                return ""
+            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if not (1900 <= y <= 2100 and 1 <= mo <= 12 and 1 <= d <= 31):
+                return ""
+            return f"{y:04d}-{mo:02d}-{d:02d}"
+
+    src = text or ""
+    # 日期 + 实施/实X（OCR 残字）
+    m = re.search(
+        r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)\s*"
+        r"实[\u4e00-\u9fff]{0,2}",
+        src,
+    )
+    if m:
+        d = _norm_catalog_date(m.group(1))
+        if d and d != (publish_date or "").strip():
+            return d
+    # 实施/实X + 日期
+    m = re.search(
+        r"实[\u4e00-\u9fff]{0,2}\s*"
+        r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)",
+        src,
+    )
+    if m:
+        d = _norm_catalog_date(m.group(1))
+        if d and d != (publish_date or "").strip():
+            return d
+    # 已有发布日时：封面底部另一个不同日期多半是实施日
+    dates = []
+    for m in re.finditer(
+        r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)",
+        src,
+    ):
+        d = _norm_catalog_date(m.group(1))
+        if d and d not in dates:
+            dates.append(d)
+    pub = (publish_date or "").strip()
+    others = [d for d in dates if d != pub]
+    if pub and len(others) == 1:
+        return others[0]
+    return ""
+
+
 def dates_from_page_results(page_results) -> tuple[str, str]:
     if isinstance(page_results, dict):
         pages = [page_results.get(1) or page_results.get("1")]
@@ -92,11 +148,37 @@ def needs_cover_date_recover(
 
 
 def _light_enhance(img: Image.Image) -> Image.Image:
-    """轻度增强底部细字；不做彩色水印抹除，避免伤日期笔画。"""
+    """轻度增强底部细字；先抹粉红「参考件」等水印，再灰度增强。"""
+    try:
+        from corelib.preprocess import wipe_pink_watermark
+        img = wipe_pink_watermark(img.convert("RGB"))
+    except Exception:
+        img = img.convert("RGB")
     gray = img.convert("L")
     gray = gray.filter(ImageFilter.MedianFilter(size=3))
     gray = ImageOps.autocontrast(gray, cutoff=1)
     return gray.convert("RGB")
+
+
+def _strong_pink_wipe(img: Image.Image) -> Image.Image:
+    """更强的品红/粉章抑制（农业农村部「参考件」大红章）。"""
+    import numpy as np
+
+    rgb = img.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.uint8)
+    r = arr[:, :, 0].astype(np.float32)
+    g = arr[:, :, 1].astype(np.float32)
+    b = arr[:, :, 2].astype(np.float32)
+    # 粉/品红：R 明显高于 G/B（含深粉「参考件」笔画）
+    pink = (r >= 120) & (r > g + 15) & (r > b + 15) & ((r + g + b) / 3.0 > 90)
+    # 保护近黑正文
+    dark = (r < 70) & (g < 70) & (b < 70)
+    mask = pink & ~dark
+    if not mask.any():
+        return rgb
+    out = arr.copy()
+    out[mask] = (255, 255, 255)
+    return Image.fromarray(out)
 
 
 def _inject_date_snippet(page_result: dict, snippet: str) -> None:
@@ -198,33 +280,63 @@ def recover_cover_dates(
         doc.close()
         pdf_render.render_page_crop(pdf_path, 1, bbox, crop_png, dpi=dpi)
         img = Image.open(crop_png).convert("RGB")
-        _light_enhance(img).save(crop_png)
-        r2 = parse_page(engine, crop_png, 1)
-        crop_text = _page_text(r2)
+        # 双路：轻度粉红抹除 + 强品红抹除，取能抽出更多日期的结果
+        candidates_img = [
+            _light_enhance(img),
+            ImageOps.autocontrast(
+                _strong_pink_wipe(img).convert("L"), cutoff=1
+            ).convert("RGB"),
+        ]
+        best_pub, best_impl, best_text = old_pub, old_impl, ""
+        for i, cand in enumerate(candidates_img):
+            trial = crop_png if i == 0 else crop_png.replace(".png", f"_w{i}.png")
+            cand.save(trial)
+            r2 = parse_page(engine, trial, 1)
+            crop_text = _page_text(r2)
+            pub, impl = _extract_dates(crop_text)
+            if not (pub and impl):
+                joined = re.sub(r"\s+", " ", crop_text)
+                p2, i2 = _extract_dates(joined)
+                pub = pub or p2
+                impl = impl or i2
+            # OCR 把「实施」扫成「实牌/实旅/实…」时的弱兜底
+            if not impl:
+                impl = _impl_date_fuzzy(crop_text, pub or old_pub)
+            score = (
+                (2 if pub else 0)
+                + (3 if impl else 0)
+                + min(len(crop_text), 200) / 200.0
+            )
+            best_score = (
+                (2 if best_pub else 0)
+                + (3 if best_impl else 0)
+                + min(len(best_text), 200) / 200.0
+            )
+            if score > best_score:
+                best_pub = pub or best_pub
+                best_impl = impl or best_impl
+                best_text = crop_text
+            # 已凑齐发布+实施则不再跑第二路，省一半 OCR
+            if (best_pub or old_pub) and (best_impl or old_impl) and best_pub and best_impl:
+                break
+        pub, impl, crop_text = best_pub, best_impl, best_text
         out["text"] = crop_text
-        pub, impl = _extract_dates(crop_text)
-        # 也尝试整段拼一行（OCR 常把左右日期拆成两行）
-        if not (pub and impl):
-            joined = re.sub(r"\s+", " ", crop_text)
-            p2, i2 = _extract_dates(joined)
-            pub = pub or p2
-            impl = impl or i2
     except Exception as e:
         print(f"[cover-date] 补扫失败: {e}", file=sys.stderr)
         return out
 
     out["publish_date"] = pub or old_pub
     out["implement_date"] = impl or old_impl
-    if not pub and not impl:
+    if not out["publish_date"] and not out["implement_date"]:
         print("[cover-date] 补扫未识别到有效日期，保留首跑", flush=True)
         return out
 
     # 构造规范日期行注入 page1
     bits = []
-    if pub:
-        bits.append(f"{pub} 发布")
-    if impl:
-        bits.append(f"{impl} 实施")
+    if out["publish_date"]:
+        bits.append(f"{out['publish_date']} 发布")
+    if out["implement_date"]:
+        bits.append(f"{out['implement_date']} 实施")
     snippet = "  ".join(bits)
     merged = dict(page1)
     merged["cover_date_recover"] = True
@@ -241,8 +353,11 @@ def recover_cover_dates(
     except OSError as e:
         print(f"[cover-date] 写缓存失败: {e}", file=sys.stderr)
 
-    out["improved"] = bool(pub or impl) and (
-        pub != old_pub or impl != old_impl or not old_pub or not old_impl
+    out["improved"] = bool(out["publish_date"] or out["implement_date"]) and (
+        out["publish_date"] != old_pub
+        or out["implement_date"] != old_impl
+        or not old_pub
+        or not old_impl
     )
     print(
         f"[cover-date] 完成 pub={out['publish_date'] or '-'} "

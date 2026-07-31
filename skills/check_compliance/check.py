@@ -61,15 +61,22 @@ def check(data):
     level1 = [s for s in secs if s["level"] == 1 and s["number"].isdigit()]
     nums = sorted(int(s["number"]) for s in level1)
     if nums:
-        expected = list(range(1, max(nums) + 1))
-        gaps = sorted(set(expected) - set(nums))
-        if gaps and len(gaps) <= len(nums):  # 有缺号但不全是
+        max_n = max(nums)
+        # OCR 偶发把页码/噪声识别为一级章号，避免 range(1, max_n+1) 撑爆内存
+        if max_n > 200 or len(nums) > 200:
             results.append({"rule_id": "C4", "status": "warn",
-                            "message": f"一级章编号可能不连续，缺失：{gaps[:10]}",
-                            "location": f"一级章号{nums[:10]}", "evidence": ""})
+                            "message": f"一级章编号异常(最大号{max_n}，共{len(nums)}个)，跳过连续性检查",
+                            "location": str(nums[:10]), "evidence": ""})
         else:
-            results.append({"rule_id": "C4", "status": "pass",
-                            "message": "一级章编号连续", "location": str(nums[:10]), "evidence": ""})
+            expected = list(range(1, max_n + 1))
+            gaps = sorted(set(expected) - set(nums))
+            if gaps and len(gaps) <= len(nums):  # 有缺号但不全是
+                results.append({"rule_id": "C4", "status": "warn",
+                                "message": f"一级章编号可能不连续，缺失：{gaps[:10]}",
+                                "location": f"一级章号{nums[:10]}", "evidence": ""})
+            else:
+                results.append({"rule_id": "C4", "status": "pass",
+                                "message": "一级章编号连续", "location": str(nums[:10]), "evidence": ""})
     else:
         results.append({"rule_id": "C4", "status": "warn",
                         "message": "未识别到一级编号章", "location": "", "evidence": ""})
@@ -132,7 +139,10 @@ def check(data):
         if not nums:
             return None
         nums = sorted(set(nums))
-        gaps = sorted(set(range(1, max(nums) + 1)) - set(nums))
+        max_n = max(nums)
+        if max_n > 200 or len(nums) > 200:
+            return (nums[:10], [f"异常最大号{max_n}，跳过连续性检查"])
+        gaps = sorted(set(range(1, max_n + 1)) - set(nums))
         return (nums, gaps)
     t = check_seq(tables, "表")
     if t:

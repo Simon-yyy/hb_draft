@@ -115,7 +115,11 @@ _LABEL_LINE_RE = re.compile(
 
 
 def _patch_ocr_md(out_dir: Path, snippet: str, *, drafter: str = "") -> bool:
-    """把前言起草单位片段注入/替换进 ocr_text.md。"""
+    """把前言起草单位片段注入/替换进 ocr_text.md。
+
+    注意：不得把合并后的完整名单写回每一条「负责/参加」标签行，
+    否则会把参加行覆盖成残缺主名单，后续抽取永久失真。
+    """
     if not snippet or len(snippet) < 8:
         return False
     md_path = out_dir / "ocr_text.md"
@@ -123,15 +127,6 @@ def _patch_ocr_md(out_dir: Path, snippet: str, *, drafter: str = "") -> bool:
         return False
     text = md_path.read_text(encoding="utf-8")
     changed = False
-    # 若已抽出干净名单，优先替换各标签行
-    if drafter and len(drafter) >= 8:
-        def _repl(m: re.Match) -> str:
-            return f"{m.group(1)}：{drafter}。"
-
-        new_text, n = _LABEL_LINE_RE.subn(_repl, text)
-        if n:
-            text = new_text
-            changed = True
     marker = "## 前言"
     block = snippet.strip()
     if block and block not in text:

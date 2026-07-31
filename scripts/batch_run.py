@@ -69,6 +69,56 @@ def make_doc_id(pdf_path: Path) -> str:
     return name[:80] or "doc"
 
 
+# Linux 单路径分量 UTF-8 上限 255；超长 PDF 文件名用 doc_id 作交付目录名
+MAX_DELIVER_NAME_BYTES = 200
+
+
+def _utf8_trim(s: str, max_bytes: int) -> str:
+    b = s.encode("utf-8")
+    if len(b) <= max_bytes:
+        return s
+    n = max_bytes
+    while n > 0:
+        try:
+            return b[:n].decode("utf-8")
+        except UnicodeDecodeError:
+            n -= 1
+    return "doc"
+
+
+def deliver_folder_name(pdf: Path, doc_id: str | None = None) -> str:
+    """交付子目录名：短文件名沿用 PDF stem，超长则用 doc_id。"""
+    stem = pdf.stem
+    if len(stem.encode("utf-8")) <= MAX_DELIVER_NAME_BYTES:
+        return stem
+    d = doc_id or make_doc_id(pdf)
+    return _utf8_trim(d, MAX_DELIVER_NAME_BYTES)
+
+
+def resolve_existing_deliver_dir(
+    parent: Path | None,
+    pdf: Path,
+    doc_id: str | None = None,
+) -> Path | None:
+    """查找已存在的交付目录（兼容 stem 与 doc_id 两种命名）。"""
+    if parent is None:
+        return None
+    seen: set[str] = set()
+    for name in (pdf.stem, deliver_folder_name(pdf, doc_id)):
+        if name in seen:
+            continue
+        seen.add(name)
+        cand = parent / name
+        try:
+            if cand.is_dir() and (
+                (cand / "ocr_text.md").exists() or (cand / "intermediate.json").exists()
+            ):
+                return cand
+        except OSError:
+            continue
+    return None
+
+
 def list_pdfs(input_dir: Path, *, recursive: bool) -> list[Path]:
     pattern = "**/*.pdf" if recursive else "*.pdf"
     files = sorted(input_dir.glob(pattern), key=lambda p: p.name.lower())
@@ -598,9 +648,14 @@ def _fast_copy_file(src: Path, dst: Path) -> bool:
     return True
 
 
-def deliver_md_json(out_dir: Path, pdf: Path, target_parent: Path) -> tuple[Path, list[str]]:
-    """把 out_dir 下全部 .md/.json 拷到 target_parent/<PDF同名文件夹>/。"""
-    dest = target_parent / pdf.stem
+def deliver_md_json(
+    out_dir: Path,
+    pdf: Path,
+    target_parent: Path,
+    doc_id: str | None = None,
+) -> tuple[Path, list[str]]:
+    """把 out_dir 下全部 .md/.json 拷到 target_parent/<交付文件夹>/。"""
+    dest = target_parent / deliver_folder_name(pdf, doc_id)
     dest.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     if not out_dir.is_dir():
@@ -981,14 +1036,14 @@ def main():
             state["updated_at"] = snap["updated_at"]
 
     def _deliver_dir_ready(path: Path | None) -> bool:
-        return bool(
-            path
-            and path.is_dir()
-            and (
-                (path / "ocr_text.md").exists()
-                or (path / "intermediate.json").exists()
+        if not path:
+            return False
+        try:
+            return path.is_dir() and (
+                (path / "ocr_text.md").exists() or (path / "intermediate.json").exists()
             )
-        )
+        except OSError:
+            return False
 
     xlsx_paths: list[Path] = []
     if args.export_xlsx:
@@ -1027,17 +1082,24 @@ def main():
                 # 导表失败不得拖垮整批（历史上曾因 extract 规则热更新 NameError 中断）
                 print(f"[xlsx][warn] refresh failed ({label or 'n/a'}): {e}", flush=True)
 
-    def _try_deliver(out_dir: Path, pdf: Path, target_parent: Path | None, status_label: str) -> tuple[str, str]:
+    def _try_deliver(
+        out_dir: Path,
+        pdf: Path,
+        target_parent: Path | None,
+        status_label: str,
+        doc_id: str | None = None,
+    ) -> tuple[str, str]:
         if target_parent is None:
             return "", status_label
         try:
-            dest, copied = deliver_md_json(out_dir, pdf, target_parent)
+            dest, copied = deliver_md_json(out_dir, pdf, target_parent, doc_id=doc_id)
             print(f"[deliver] {dest}  ({len(copied)} files: {', '.join(copied)})", flush=True)
             if fail_part_dir is not None and target_parent == deliver_part_dir:
-                stale = fail_part_dir / pdf.stem
-                if stale.is_dir():
-                    shutil.rmtree(stale)
-                    print(f"[deliver] removed stale fail copy: {stale.name}", flush=True)
+                for name in {pdf.stem, deliver_folder_name(pdf, doc_id)}:
+                    stale = fail_part_dir / name
+                    if stale.is_dir():
+                        shutil.rmtree(stale)
+                        print(f"[deliver] removed stale fail copy: {stale.name}", flush=True)
             cleanup_after_deliver(out_dir, output_root)
             return str(dest), status_label
         except Exception as e:
@@ -1051,10 +1113,8 @@ def main():
         catalog_src = out_dir
         if not (out_dir / "ocr_text.md").exists():
             for parent in (deliver_part_dir, fail_part_dir):
-                if parent is None:
-                    continue
-                cand = parent / pdf.stem
-                if (cand / "ocr_text.md").exists():
+                cand = resolve_existing_deliver_dir(parent, pdf, doc_id)
+                if cand is not None and (cand / "ocr_text.md").exists():
                     catalog_src = cand
                     break
         fields_ok, _data, missing = check_catalog_fields(catalog_src)
@@ -1070,6 +1130,7 @@ def main():
                 pdf,
                 deliver_part_dir,
                 label,
+                doc_id=doc_id,
             )
             return dest, msg, "ok", missing
         tip = f"missing_fields:{','.join(missing)}"
@@ -1079,6 +1140,7 @@ def main():
             pdf,
             fail_part_dir,
             f"{status_label}; {tip}".strip("; "),
+            doc_id=doc_id,
         )
         return dest, msg, "field_fail", missing
 
@@ -1181,19 +1243,42 @@ def main():
             # 续跑时：检查点已 ok 且交付目录仍在，不再重复拷到 SMB（否则调度阶段极慢）
             prev_deliver_s = str(prev.get("deliver_dir") or "").strip()
             prev_deliver = Path(prev_deliver_s) if prev_deliver_s else None
-            deliver_dest = deliver_part_dir / pdf.stem if deliver_part_dir else None
+            deliver_dest = resolve_existing_deliver_dir(
+                deliver_part_dir, pdf, doc_id
+            )
             if ck_status == "ok" and _deliver_dir_ready(prev_deliver):
                 deliver_dir = str(prev_deliver)
                 msg = "already_done; deliver_reuse"
                 cat_st = "ok"
                 missing = list(prev.get("missing_fields") or [])
                 print(f"[deliver][reuse] {prev_deliver.name}", flush=True)
-            elif _deliver_dir_ready(deliver_dest):
+            elif deliver_dest is not None and _deliver_dir_ready(deliver_dest):
                 deliver_dir = str(deliver_dest)
                 msg = "already_done; deliver_exists"
                 cat_st = "ok"
                 missing = list(prev.get("missing_fields") or [])
                 print(f"[deliver][reuse] {deliver_dest.name}", flush=True)
+            elif ck_status == "ok" and prev_deliver and not _deliver_dir_ready(prev_deliver):
+                # 检查点 ok 但交付目录缺失 → 工作区已完成则收尾重交付
+                print(
+                    f"[deliver][warn] checkpoint ok but missing deliver dir for {doc_id}",
+                    flush=True,
+                )
+                if pipeline_done(out_dir, args.stage):
+                    finalize_jobs.append({
+                        "idx": idx,
+                        "pdf": pdf,
+                        "doc_id": doc_id,
+                        "out_dir": out_dir,
+                        "action": action,
+                        "stage_override": None,
+                        "finalize_only": True,
+                    })
+                    print(f"[finalize][defer] {doc_id}", flush=True)
+                    continue
+                deliver_dir, msg, cat_st, missing = _deliver_by_fields(
+                    out_dir, pdf, doc_id, "redeliver_missing"
+                )
             elif pipeline_done(out_dir, args.stage):
                 # 工作区已跑完但未交付 → 并行收尾，避免调度阶段串行 extract/deliver
                 finalize_jobs.append({
@@ -1334,7 +1419,9 @@ def main():
         if err is not None:
             _note_fail()
             if fail_part_dir is not None and out_dir.exists():
-                deliver_dir, _ = _try_deliver(out_dir, pdf, fail_part_dir, f"pipeline_error:{err}")
+                deliver_dir, _ = _try_deliver(
+                    out_dir, pdf, fail_part_dir, f"pipeline_error:{err}", doc_id=doc_id
+                )
             _save_item(doc_id, {
                 "pdf": str(pdf), "status": "fail",
                 "updated_at": datetime.now().isoformat(timespec="seconds"),
@@ -1351,7 +1438,9 @@ def main():
             # 统一快速交付：跳过逐条 extract_one（字段留到收尾 --export-xlsx 统一抽）
             if deliver_part_dir is not None:
                 tip = "finalize_only" if fast else "fast_deliver"
-                deliver_dir, msg = _try_deliver(out_dir, pdf, deliver_part_dir, tip)
+                deliver_dir, msg = _try_deliver(
+                    out_dir, pdf, deliver_part_dir, tip, doc_id=doc_id
+                )
                 status = "ok" if deliver_dir else "fail"
                 if deliver_dir:
                     src = out_dir if (out_dir / "ocr_text.md").exists() else Path(deliver_dir)
@@ -1379,13 +1468,17 @@ def main():
             msg = "exit=0_but_outputs_incomplete"
             rc = 1
             if fail_part_dir is not None:
-                deliver_dir, msg = _try_deliver(out_dir, pdf, fail_part_dir, msg)
+                deliver_dir, msg = _try_deliver(
+                    out_dir, pdf, fail_part_dir, msg, doc_id=doc_id
+                )
         else:
             _note_fail()
             status = "fail"
             msg = f"exit={rc}"
             if fail_part_dir is not None and out_dir.exists():
-                deliver_dir, msg = _try_deliver(out_dir, pdf, fail_part_dir, msg)
+                deliver_dir, msg = _try_deliver(
+                    out_dir, pdf, fail_part_dir, msg, doc_id=doc_id
+                )
 
         _save_item(doc_id, {
             "pdf": str(pdf), "status": status,

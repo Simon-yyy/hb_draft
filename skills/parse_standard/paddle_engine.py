@@ -488,6 +488,103 @@ def make_local_engine():
     return _LOCAL_ENGINE
 
 
+_LIGHT_ENGINE = None
+
+
+class LightOcrEngine:
+    """轻量 PaddleOCR（仅检测+识别），供封面日期等高频小图补扫。
+
+    默认 PP-OCRv4_mobile：本环境默认 PP-OCRv5/v6 加载会触发 strides 属性错误。
+    """
+
+    def __init__(self):
+        import paddle
+        from paddleocr import PaddleOCR
+
+        os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+        paddle.set_device("gpu")
+        self._ocr = PaddleOCR(
+            lang="ch",
+            ocr_version="PP-OCRv4",
+            use_doc_orientation_classify=False,
+            use_doc_unwarping=False,
+            use_textline_orientation=False,
+        )
+
+    @staticmethod
+    def _unwrap_result(item) -> dict:
+        if item is None:
+            return {}
+        if hasattr(item, "json"):
+            try:
+                j = item.json
+                item = j() if callable(j) else j
+            except Exception:
+                pass
+        if hasattr(item, "keys") and not isinstance(item, dict):
+            try:
+                item = dict(item)
+            except Exception:
+                return {}
+        if not isinstance(item, dict):
+            return {}
+        # paddlex OCRResult.json → {"res": {...}}
+        inner = item.get("res")
+        if isinstance(inner, dict) and (
+            "rec_texts" in inner or "dt_polys" in inner or "overall_ocr_res" in inner
+        ):
+            return inner
+        return item
+
+    def predict(self, image_path: str):
+        raw = self._ocr.predict(image_path)
+        # paddleocr 3.x: list[OCRResult] 或 list[dict]
+        item = raw[0] if isinstance(raw, list) and raw else raw
+        item = self._unwrap_result(item)
+        texts = list(item.get("rec_texts") or [])
+        polys = list(item.get("rec_polys") or item.get("dt_polys") or [])
+        # 兼容旧 ocr() 返回格式
+        if not texts and isinstance(raw, list) and raw and isinstance(raw[0], list):
+            texts, polys = [], []
+            for line in raw[0]:
+                if not line or len(line) < 2:
+                    continue
+                poly, tr = line[0], line[1]
+                t = tr[0] if isinstance(tr, (list, tuple)) else str(tr)
+                if t:
+                    texts.append(t)
+                    polys.append(poly)
+        angles = item.get("textline_orientation_angles")
+        if not isinstance(angles, list) or len(angles) != len(texts):
+            angles = [0.0] * len(texts)
+        return [
+            {
+                "overall_ocr_res": {
+                    "rec_texts": texts,
+                    "rec_polys": polys,
+                    "textline_orientation_angles": angles,
+                }
+            }
+        ]
+
+
+def make_light_local_engine():
+    """本进程轻量 OCR 单例（封面日期补跑等）。"""
+    global _LIGHT_ENGINE
+    if _LIGHT_ENGINE is not None:
+        return _LIGHT_ENGINE
+    proj_models = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "models",
+        "official_models",
+    )
+    if os.path.isdir(proj_models):
+        os.environ["PADDLE_PDX_OFFICIAL_HOME"] = os.path.dirname(proj_models)
+    print("[paddle] load light PaddleOCR (local GPU)", flush=True)
+    _LIGHT_ENGINE = LightOcrEngine()
+    return _LIGHT_ENGINE
+
+
 def make_engine():
     """构造 OCR 引擎。
 

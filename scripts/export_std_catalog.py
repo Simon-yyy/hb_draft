@@ -158,6 +158,17 @@ def _extract_publish_implement_dates(text: str) -> tuple[str, str]:
         m = _DATE_IMPL_LABEL_RE.search(src) or _DATE_IMPL_RE.search(src)
         if m:
             impl = _norm_catalog_date(m.group(1))
+    # 水印导致「实施」→「实牌/实旅/实…」时：日期+实X
+    if not impl:
+        m = re.search(
+            r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)\s*"
+            r"实[\u4e00-\u9fff]{0,2}",
+            src,
+        )
+        if m:
+            cand = _norm_catalog_date(m.group(1))
+            if cand and cand != pub:
+                impl = cand
     # 同行「YYYY-MM-DD 发布 / YYYY-MM-DD 实施」类弱匹配兜底
     if not pub or not impl:
         for line in src.splitlines():
@@ -174,16 +185,19 @@ def _extract_publish_implement_dates(text: str) -> tuple[str, str]:
                 )
                 if dm:
                     pub = _norm_catalog_date(dm.group(1) if dm.lastindex else dm.group(0))
-            if (not impl) and "实施" in line:
+            if (not impl) and ("实施" in line or re.search(r"实[\u4e00-\u9fff]", line)):
                 dm = (
                     _DATE_IMPL_LABEL_RE.search(line)
                     or re.search(
-                        r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)\s*实施",
+                        r"(\d{4}\s*[-—./年]\s*\d{1,2}\s*[-—./月]\s*\d{1,2}\s*日?)\s*"
+                        r"(?:实施|实[\u4e00-\u9fff]{0,2})",
                         line,
                     )
                 )
                 if dm:
-                    impl = _norm_catalog_date(dm.group(1))
+                    cand = _norm_catalog_date(dm.group(1))
+                    if cand and cand != pub:
+                        impl = cand
             if pub and impl:
                 break
     return pub, impl
@@ -241,15 +255,19 @@ _BARE_JOIN_UNIT = (
     r"(?:参编|参加编制|参与编制)单位(?:有)?|"
     r"参加单位(?:有)?"
 )
+# 裸「起草单位」不得吃进「参加/参与起草单位」：否则参加名单会进主段，
+# 再被 _union_drafter_names 按高分排到负责单位前面，破坏「先负责后参加」顺序。
+_BARE_DRAFT_UNIT = r"(?<!参加)(?<!参与)起草(?:负责)?(?:的)?单位(?:有)?"
+_EXPLICIT_MAIN_DRAFT_UNIT = r"(?:主要|负责|负贵)起草(?:负责)?(?:的)?单位(?:有)?"
 _DRAFTER_MAIN_LABEL = (
     rf"(?:"
     rf"{_DOC_REF}(?:的)?{_DRAFTER_METHOD}(?:的)?"
     rf"(?:"
-    rf"(?:主要|负责|负贵)?起草(?:负责)?(?:的)?单位(?:有)?|"
+    rf"{_EXPLICIT_MAIN_DRAFT_UNIT}|{_BARE_DRAFT_UNIT}|"
     rf"(?:主编|编制)(?:单位|部门)(?:有)?"
     rf")"
     rf"|"
-    rf"(?:主要|负责|负贵)?起草(?:负责)?(?:的)?单位(?:有)?|"
+    rf"{_EXPLICIT_MAIN_DRAFT_UNIT}|{_BARE_DRAFT_UNIT}|"
     rf"{_BARE_MAIN_UNIT}"
     rf")"
 )
@@ -289,6 +307,9 @@ _DRAFTER_JOIN_RE = re.compile(
     rf"{_DRAFTER_JOIN_LABEL}{_DRAFTER_AFTER_LABEL}(.+?)"
     r"(?="
     rf"{_DRAFTER_PERSON_LABEL}|"
+    rf"{_DRAFTER_MAIN_LABEL}|"
+    rf"{_DRAFTER_JOIN_LABEL}|"
+    rf"{_DOC_REF}由|"
     rf"{_DOC_REF}首次发布|"
     r"\n#{1,6}\s|"
     r"\n\d+(?:\.\d+)*\s*范围|"
@@ -338,6 +359,8 @@ _ORG_HINT_RE = re.compile(
     r"工业园|总队|支队|大队|院士工作站|工作站|"
     # 分支机构：…有限公司通号分公司 / …股份有限公司北京分行
     r"分公司|分行|办事处|营业部|代表处|分社|"
+    # 金融行标常见：××银行 / 中国银联（无「公司」尾时也要认作单位）
+    r"银行|银联|联盟|"
     # 含 OCR 残字：检验检验局 / 检物检疫局；厅/局 覆盖建设厅、消防局等
     r"检验检疫局|检验检验局|检物检疫局|检疫局|"
     r"出入境检验检疫局|出人境检验检疫局|质量技术监督局|监督局|消防局|海关|"
@@ -1187,6 +1210,24 @@ def _clean_org_name(name: str) -> str:
     # 折行：「通号分 公司」「嘉兴分 公司」→「…分公司」
     t = re.sub(r"(分)\s+(公司|行|院|处)", r"\1\2", t)
     t = re.sub(r"(有限公司|股份公司|有限责任公司)([\u4e00-\u9fff]{1,12}分)\s*(公司)", r"\1\2\3", t)
+    t = re.sub(r"(有限)\s+(责任\s*)?公司", r"有限\2公司", t)
+    t = re.sub(r"(股份有限)\s*公司", r"\1公司", t)
+    # 已去空白后仍残缺的尾缀：…广州分 / …研究院有限 / …有限公
+    if re.search(
+        r"(?:有限责任公司|有限公司|股份公司)[\u4e00-\u9fff]{1,12}分$", t
+    ):
+        t += "公司"
+    elif re.search(r"(?:有限责任|股份有限|有限公)$", t):
+        t = re.sub(r"有限公$", "有限公司", t)
+        t = re.sub(r"(?:有限责任|股份有限)$", lambda m: m.group(0) + "公司", t)
+    elif t.endswith("股份有"):
+        t += "限公司"
+    elif re.search(r"(?:研究院|研究所|中心|学院|大学|厂|集团)有限$", t):
+        t += "公司"
+    elif re.search(r"有限$", t) and "公司" not in t[-6:]:
+        # 「…化工研究院有限」/「…集团有限」类
+        if re.search(r"(?:院|所|中心|厂|社|店|部|集团)$", t[:-2]) or "（" in t or "(" in t:
+            t += "公司"
     # 去掉分段内残留标签（起草单位 / 主编单位 / 参编单位）
     t = re.sub(
         rf"(?:{_DRAFTER_MAIN_LABEL}|{_DRAFTER_JOIN_LABEL})\s*{_DRAFTER_SEP}?\s*",
@@ -1280,20 +1321,110 @@ def _clean_org_name(name: str) -> str:
     return t
 
 
-def _split_glued_orgs(name: str) -> list[str]:
-    """拆开粘连单位：天津津宝…有限公司北京管乐器厂。
+# 「…银行」后紧贴下一家（另一银行/银联/检测中心/公司）→ 顿号丢失粘连
+# 注意：排除「银行间…」（银行间市场清算所等），避免把「银行」从词中切开
+_BANK_GLUE_NEXT_RE = re.compile(
+    r"银行(?!间)(?="
+    r"中国(?:工商银行|农业银行|银行|建设银行|邮政|人民银行|银联|金融|民生银行|光大银行)|"
+    r"华夏银行|交通银行|中信银行|民生银行|招商银行|兴业银行|"
+    r"光大银行|平安银行|广发银行|浦发银行|上海浦东发展银行|上海银行|"
+    r"北京银行|南京银行|宁波银行|江苏银行|浙商银行|渤海银行|恒丰银行|"
+    r"银行卡|中金|中钞|支付宝|财付通|中移|华为|"
+    r"[\u4e00-\u9fff]{2,20}(?:有限责任公司|股份有限公司|有限公司|股份公司)"
+    r")"
+)
+# 「…分行/中心支行/营业管理部」后紧贴另一人民银行分支
+_BANK_BRANCH_GLUE_NEXT_RE = re.compile(
+    r"(?:中心支行|分行|支行|营业管理部)(?=中国(?:人民银行|银行|工商|农业|建设|邮政|银联))"
+)
+_UNIONPAY_GLUE_NEXT_RE = re.compile(
+    r"(中国银联(?:股份有限公司)?)"
+    r"(?="
+    r"中国|华夏|交通|中信|民生|招商|银行卡|中金|中钞|支付宝|财付通"
+    r")"
+)
 
-    仅当尾缀后紧跟新的单位名时才拆；避免把「…集团有限公司」拆断。
-    也不拆「…有限公司通号分公司 / …股份有限公司北京分行」这类分支写法。
+
+def _split_bank_glued(name: str) -> list[str]:
+    """拆「中国工商银行中国农业银行…」「…分行中国人民银行…」类粘连。"""
+    if not name or ("银行" not in name and "银联" not in name):
+        return [name]
+    # 先拆「中国银联…中国工商…」
+    chunks: list[str] = []
+    start = 0
+    for m in _UNIONPAY_GLUE_NEXT_RE.finditer(name):
+        if m.start() > start:
+            chunks.append(name[start : m.start()])
+        chunks.append(m.group(1))
+        start = m.end(1)
+    if start < len(name):
+        chunks.append(name[start:])
+    if not chunks:
+        chunks = [name]
+
+    out: list[str] = []
+    for chunk in chunks:
+        if "银行" not in chunk:
+            if chunk:
+                out.append(chunk)
+            continue
+        # 合并两类切点：…银行|下一家 与 …分行|中国人民银行…
+        cuts = {0, len(chunk)}
+        for m in _BANK_GLUE_NEXT_RE.finditer(chunk):
+            cuts.add(m.end())
+        for m in _BANK_BRANCH_GLUE_NEXT_RE.finditer(chunk):
+            cuts.add(m.end())
+        ordered = sorted(cuts)
+        for a, b in zip(ordered, ordered[1:]):
+            piece = chunk[a:b].strip()
+            if piece:
+                out.append(piece)
+    out = [p.strip() for p in out if p and p.strip()]
+    return out if len(out) > 1 else [name]
+
+
+def _split_glued_orgs(name: str) -> list[str]:
+    """仅拆 OCR 把两家企业粘在一起、中间丢了顿号的情况。
+
+    起草单位名单以顿号「、」分隔为准，不得在「研究院/研究所/协会/中心」等处
+    切开同一单位全称，例如：
+      中国水产科学研究院黄海水产研究所  → 保持一个
+      中国石油…有限公司西南油气田分公司工程技术研究院 → 保持一个
+
+    仅当「有限公司/股份公司」后紧跟另一家独立企业（亦以公司/厂结尾）时才拆：
+      天津津宝…有限公司北京管乐器厂 → 两家
+
+    另拆金融行标常见的「…银行中国…银行」粘连。
     """
     if not name:
         return []
     # 折行空格先合并，再判断是否分支后缀
     name = re.sub(r"(分)\s+(公司|行|院|处)", r"\1\2", name)
+
+    bank_parts = _split_bank_glued(name)
+    if len(bank_parts) > 1:
+        # 各段再跑公司粘连拆分
+        out: list[str] = []
+        for bp in bank_parts:
+            out.extend(_split_glued_orgs_companies(bp))
+        return out or [name]
+    return _split_glued_orgs_companies(name)
+
+
+def _split_glued_orgs_companies(name: str) -> list[str]:
+    """公司类尾缀后的粘连拆分（不含银行链）。"""
+    if not name:
+        return []
+    # 只在公司类尾缀后考虑粘连拆分；研究院/研究所/协会等一律不切
     suffixes = (
-        "有限责任公司", "有限公司", "股份公司", "集团公司", "研究所", "研究院",
-        "科研院", "科研所", "协会", "学会", "中心", "总站", "管理局", "出版社",
-        "办公室", "厂",
+        "有限责任公司",
+        "股份有限公司",
+        "有限公司",
+        "股份公司",
+        "集团公司",
+    )
+    _second_co_re = re.compile(
+        r"(?:有限责任公司|股份有限公司|有限公司|股份公司|(?<![公分])厂)$"
     )
     parts: list[str] = []
     i = 0
@@ -1311,13 +1442,13 @@ def _split_glued_orgs(name: str) -> list[str]:
             # 分支机构是同一单位名的一部分，不拆
             if _BRANCH_TAIL_RE.match(rest):
                 continue
-            # 「…集团公司第十三研究所 / 第七二五研究所」是同一单位，不在集团公司后切开
+            # 「…集团公司第十三研究所」是同一单位，不拆
             if suf in ("集团公司", "集团") and re.match(
                 r"第[一二三四五六七八九十百千零〇\d]+(?:研究所|研究院|设计院)",
                 rest,
             ):
                 continue
-            # 「…股份有限公司保（中国）有限公司」：下一字可能只有 1 个汉字再接括号
+            # 「…股份有限公司保（中国）有限公司」
             if re.match(
                 r"[\u4e00-\u9fff]{1,8}[（(][\u4e00-\u9fffA-Za-z0-9]+[）)].{0,20}"
                 r"(?:有限公司|股份公司|有限责任公司)",
@@ -1326,9 +1457,15 @@ def _split_glued_orgs(name: str) -> list[str]:
                 if cut < 0 or end < cut:
                     cut = end
                 continue
-            if re.match(r"[\u4e00-\u9fff]{2,}", rest) and not rest.startswith(("有限", "股份")):
-                if cut < 0 or end < cut:
-                    cut = end
+            # 下一段必须也是独立企业，否则视为同一单位后缀部门/院所
+            if not (
+                re.match(r"[\u4e00-\u9fff]{2,}", rest)
+                and not rest.startswith(("有限", "股份"))
+                and _second_co_re.search(rest)
+            ):
+                continue
+            if cut < 0 or end < cut:
+                cut = end
         if cut > i:
             parts.append(name[i:cut])
             i = cut
@@ -1436,10 +1573,11 @@ def _is_valid_org_name(name: str) -> bool:
     ):
         return False
     # 裸分支残片：「通号分公司」「上海分公司」（无上级公司主体）
+    # 但「中国人民银行广州分行」等有银行主体，保留
     if re.fullmatch(
         r"[\u4e00-\u9fff]{1,10}(?:分公司|分行|分院|办事处|营业部|代表处|分社)",
         name,
-    ) and not re.search(r"(?:有限|股份|集团|大学|研究院|研究所)", name):
+    ) and not re.search(r"(?:有限|股份|集团|大学|研究院|研究所|银行)", name):
         return False
     # 两段单位粘连：「…富锂科国合通用…股份公司」
     if len(name) >= 18 and len(
@@ -1555,6 +1693,33 @@ def _distinct_company_siblings(a: str, b: str) -> bool:
     return SequenceMatcher(None, ca, cb).ratio() < 0.75
 
 
+def _distinct_institute_siblings(a: str, b: str) -> bool:
+    """同一母院下不同下属所，不可当 OCR 重复合并。
+
+    例：中国水产科学研究院黄海水产研究所 vs 中国水产科学研究院南海水产研究所。
+    """
+    if not a or not b or a == b:
+        return False
+    parents = (
+        "中国水产科学研究院",
+        "中国农业科学院",
+        "中国林业科学研究院",
+        "中国医学科学院",
+        "中国地质科学院",
+        "中国科学院",
+    )
+    for p in parents:
+        if a.startswith(p) and b.startswith(p):
+            ta, tb = a[len(p) :], b[len(p) :]
+            if not ta or not tb or ta == tb:
+                return False
+            if re.search(r"(?:研究所|研究院|研究中心|中心)$", ta) and re.search(
+                r"(?:研究所|研究院|研究中心|中心)$", tb
+            ):
+                return True
+    return False
+
+
 def _org_similarity(a: str, b: str) -> float:
     """单位名近似度（用于 OCR 重复行去重）。"""
     from difflib import SequenceMatcher
@@ -1565,6 +1730,15 @@ def _org_similarity(a: str, b: str) -> float:
         return 1.0
     # 同后缀不同主体：黑龙江/吉林出入境检验检疫局、各地海关等，不可当 OCR 重复
     if _distinct_agency_siblings(a, b):
+        return 0.0
+    # 不同银行（中国银行 vs 中国工商银行）
+    if _distinct_bank_siblings(a, b):
+        return 0.0
+    # 不同分行/中心支行
+    if _distinct_bank_branch_siblings(a, b):
+        return 0.0
+    # 同母院不同下属所（黄海所/南海所）
+    if _distinct_institute_siblings(a, b):
         return 0.0
     # 同行业不同公司（山东华鹏玻璃 vs 山东省药用玻璃）保留两家
     if _distinct_company_siblings(a, b):
@@ -1613,6 +1787,61 @@ def _distinct_agency_siblings(a: str, b: str) -> bool:
     return True
 
 
+def _distinct_bank_siblings(a: str, b: str) -> bool:
+    """中国银行 / 中国工商银行 / 华夏银行 等不同银行，不可当 OCR 重复合并。"""
+    if not a or not b or a == b:
+        return False
+    # 仅处理以「银行」结尾（含「…银行股份有限公司」先剥公司尾）
+    def _bank_core(s: str) -> str | None:
+        t = re.sub(
+            r"(?:股份有限公司|有限责任公司|有限公司|股份公司)$",
+            "",
+            s or "",
+        )
+        if not t.endswith("银行"):
+            return None
+        return t
+
+    ca, cb = _bank_core(a), _bank_core(b)
+    if not ca or not cb:
+        return False
+    if ca == cb:
+        return False
+    # 前缀不同即不同银行（中国 vs 中国工商 vs 华夏）
+    return ca[:-2] != cb[:-2] or ca != cb
+
+
+_BANK_BRANCH_TAIL_RE = re.compile(r"(?:中心支行|分行|支行)$")
+
+
+def _distinct_bank_branch_siblings(a: str, b: str) -> bool:
+    """中国人民银行广州分行 vs 成都分行 / 杭州中心支行 — 不同分支保留。
+
+    另：总行「中国人民银行」与「中国人民银行广州分行」并存时也保留两个。
+    """
+    if not a or not b or a == b:
+        return False
+    # 总行 vs 其分行/中心支行
+    for short, long in ((a, b), (b, a)):
+        if short.endswith("银行") and long.startswith(short) and _BANK_BRANCH_TAIL_RE.search(
+            long
+        ):
+            return True
+    ma, mb = _BANK_BRANCH_TAIL_RE.search(a), _BANK_BRANCH_TAIL_RE.search(b)
+    if not ma or not mb:
+        return False
+    ha, hb = a[: ma.start()], b[: mb.start()]
+    if not ha or not hb or ha == hb:
+        return False
+    # 同属人民银行/某银行体系下的不同城市分支
+    if "银行" in ha and "银行" in hb:
+        return True
+    # 「杭州中心支行」vs「宁波市中心支行」残片也视为不同
+    if ma.group(0) == mb.group(0) and ha != hb:
+        return True
+    return False
+
+
 def _dedupe_near_orgs(parts: list[str]) -> list[str]:
     """去掉 OCR 近重复单位（如 汉尧富锂/汉尧富理、研充院/研究院）。保留更完整者。"""
     def _strip_campus(s: str) -> str:
@@ -1633,6 +1862,12 @@ def _dedupe_near_orgs(parts: list[str]) -> list[str]:
             if _campus_variants(name, old):
                 continue
             if _distinct_agency_siblings(name, old):
+                continue
+            if _distinct_bank_siblings(name, old):
+                continue
+            if _distinct_bank_branch_siblings(name, old):
+                continue
+            if _distinct_institute_siblings(name, old):
                 continue
             if _org_similarity(name, old) >= 0.78:
                 hit = i
@@ -1673,6 +1908,54 @@ def _dedupe_near_orgs(parts: list[str]) -> list[str]:
     return kept
 
 
+def repair_false_split_drafter(drafter: str) -> str:
+    """把误拆的「母院、下属所」合并回同一单位（就地修已导出表也用此函数）。
+
+    例：中国水产科学研究院、黄海水产研究所
+      → 中国水产科学研究院黄海水产研究所
+
+    不合并：中国气象科学研究院、国家气象中心（后者以「国家」起头，是另一单位）
+    """
+    if not drafter or "、" not in drafter:
+        return drafter or ""
+    parts = [p.strip() for p in str(drafter).split("、") if p.strip()]
+    if len(parts) < 2:
+        return "、".join(parts)
+
+    parent_tail = re.compile(r"(?:科学研究院|科学院|研究院|科研院)$")
+    sub_inst = re.compile(
+        r"^[\u4e00-\u9fff（(）)\d]{2,24}"
+        r"(?:研究所|研究院|研究中心|检测中心|工程中心|技术中心|中心)$"
+    )
+    # 下属段若以另一独立机构起头，不合并（国家/中国/…省…/××工业…）
+    # 「机械工业农用运输车发展研究中心」等是并列单位，不能并进「…科学研究院」
+    sub_block = re.compile(
+        r"^(?:中国|中华人民共和国|国家|全国|"
+        r"(?:机械|石油|煤炭|化学|电子|航空|航天|船舶|核|兵器|轻工|纺织|建材|冶金)工业|"
+        r"北京|上海|天津|重庆|"
+        r"[\u4e00-\u9fff]{2,10}(?:省|市|自治区|特别行政区))"
+    )
+
+    out: list[str] = []
+    i = 0
+    while i < len(parts):
+        cur = parts[i]
+        while i + 1 < len(parts):
+            nxt = parts[i + 1]
+            if (
+                parent_tail.search(cur)
+                and sub_inst.match(nxt)
+                and not sub_block.match(nxt)
+            ):
+                cur = cur + nxt
+                i += 1
+                continue
+            break
+        out.append(cur)
+        i += 1
+    return "、".join(out)
+
+
 def _score_drafter_chunk(raw: str) -> int:
     """评估一段起草单位原文质量；用于多段 OCR 重复时选最优，避免脏合并。"""
     if not raw:
@@ -1680,6 +1963,14 @@ def _score_drafter_chunk(raw: str) -> int:
     s = raw.strip()
     if re.search(r"发布机构不承担|涉及专利|请注意本(?:文件|标准)", s):
         return -100
+    # 串进提出/归口/重复标签的脏段：名单再长也不能压过干净段
+    if re.search(
+        r"(?:本标准由|提出[。．.]|归口[。．.]|"
+        r"(?:负责|参加|参与|主要)?起草单位[：:]|"
+        r"(?:主编|参编)单位[：:])",
+        s,
+    ):
+        return -50
     # 明显截断在半个词 / 水印残片 / OCR 错字
     if re.search(r"(?:富锂科|富理科|汉尧富理|公司国标)$", s):
         return -20
@@ -1713,10 +2004,58 @@ def _score_drafter_chunk(raw: str) -> int:
     return score
 
 
+def _heal_drafter_linebreak_gaps(s: str) -> str:
+    """合并 OCR 折行造成的单位名断裂空白。
+
+    例：广州分 公司 → 广州分公司；研究院有限 公司 → 研究院有限公司
+    必须在按空格拆多单位之前做，否则会把「公司」拆成独立段并丢弃。
+    """
+    if not s or not re.search(r"\s", s):
+        return s
+    t = s
+    t = re.sub(r"(分)\s+(公司|行|院|处|社)", r"\1\2", t)
+    t = re.sub(r"(有限)\s+(责任\s*)?公司", r"有限\2公司", t)
+    t = re.sub(r"有限责任\s+公司", "有限责任公司", t)
+    t = re.sub(r"(股份)\s+有限(\s*)公司", r"股份有限公司", t)
+    t = re.sub(r"(股份有限)\s+公司", r"\1公司", t)
+    t = re.sub(r"(有限公司|股份公司|有限责任公司)([\u4e00-\u9fff]{1,12}分)\s+(公司)", r"\1\2\3", t)
+    t = re.sub(r"(研究)\s+(院|所|中心)", r"\1\2", t)
+    t = re.sub(r"(集团)\s+(公司)", r"\1\2", t)
+    t = re.sub(r"(委员)\s+(会)", r"\1\2", t)
+    # 「中国人民银行杭 州中心支行」城市名折行
+    t = re.sub(
+        r"(银行)([\u4e00-\u9fff])\s+([\u4e00-\u9fff]{0,8}(?:中心支行|分行|支行))",
+        r"\1\2\3",
+        t,
+    )
+    # 「中国人民银行 杭州中心支行」折行空格
+    t = re.sub(
+        r"(银行)\s+([\u4e00-\u9fff]{2,12}(?:中心支行|分行|支行))",
+        r"\1\2",
+        t,
+    )
+    # 「中国农业银 行」
+    t = re.sub(r"(银)\s+(行)", r"\1\2", t)
+    # 「中国银联股份有 限公司」「…金卡科 技有限公司」「研究院有 限责任公司」
+    t = re.sub(r"股份有\s*限\s*公司", "股份有限公司", t)
+    t = re.sub(r"有\s+限责任公司", "有限责任公司", t)
+    t = re.sub(r"有\s+限公司", "有限公司", t)
+    t = re.sub(r"(股)\s+(份(?:有限)?公司)", r"\1\2", t)
+    t = re.sub(r"(科)\s+(技)", r"\1\2", t)
+    # 「北京银联 金卡科技…」
+    t = re.sub(r"(银联)\s+(金卡)", r"\1\2", t)
+    return t
+
+
 def _split_space_separated_orgs(s: str) -> str:
     """把空格分隔的多个完整单位名改成顿号：`A办公室 B总站 C物资处`。"""
     if not s or not re.search(r"\s", s):
         return s
+    s = _heal_drafter_linebreak_gaps(s)
+    suffix_only = re.compile(
+        r"^(?:有限)?(?:责任)?公司|研究院?|研究所|中心|厂|集团|协会|学会$"
+    )
+    incomplete_tail = re.compile(r"(?:分|有限|股份|责任|研究|集团|委员)$")
     out: list[str] = []
     for seg in s.split("、"):
         seg = seg.strip()
@@ -1728,6 +2067,26 @@ def _split_space_separated_orgs(s: str) -> str:
         tokens = [t for t in re.split(r"\s+", seg) if t]
         buf = tokens[0]
         for tok in tokens[1:]:
+            # 折行残片：…分 + 公司 / …有限 + 公司 → 必须粘回
+            if incomplete_tail.search(buf) and re.match(
+                r"^(?:公司|责任公司|有限公司|院|所|中心|会)", tok
+            ):
+                buf = buf + tok
+                continue
+            # 「…银行」+「杭州中心支行」折行，不可拆成两家
+            if buf.endswith("银行") and re.match(
+                r"^[\u4e00-\u9fff]{2,12}(?:中心支行|分行|支行)$", tok
+            ):
+                buf = buf + tok
+                continue
+            # 「北京银联」+「金卡科技有限公司」折行
+            if buf.endswith("银联") and tok.startswith("金卡"):
+                buf = buf + tok
+                continue
+            # 裸「公司」等不能单独起一个新单位
+            if suffix_only.match(tok):
+                buf = buf + tok
+                continue
             if _ORG_HINT_RE.search(buf) and _ORG_HINT_RE.search(tok):
                 out.append(buf)
                 buf = tok
@@ -1736,6 +2095,84 @@ def _split_space_separated_orgs(s: str) -> str:
         if buf:
             out.append(buf)
     return "、".join(out)
+
+
+# 句号后若以残缺尾缀起头，视为粘连噪声（非下一单位）
+_DRAFTER_PERIOD_RESIDUE_RE = re.compile(
+    r"^(?:究院|限公司|院有限|司有限|有限公司|公司有限|任公司|份公司)"
+)
+# 下一单位常见起首（含 OCR 后仍可辨的机构前缀）
+_DRAFTER_NEXT_ORG_START_RE = re.compile(
+    r"^(?:"
+    r"中国|中华人民共和国|中海油|中海石油|国家|江苏|浙江|山东|广东|北京|上海|"
+    r"天津|重庆|河南|河北|四川|湖北|湖南|安徽|福建|江西|辽宁|吉林|黑龙江|"
+    r"陕西|山西|云南|贵州|甘肃|青海|海南|内蒙古|广西|宁夏|新疆|西藏|"
+    r"石油|石化|海油|管网|海关|检验|疾控|农业|水利|电力|烟草|邮政|"
+    r"[\u4e00-\u9fff]{0,6}(?:石油|石化|天然气|海洋|管网)"
+    r")"
+)
+
+
+def _looks_like_drafter_org_segment(seg: str) -> bool:
+    """判断一段文字是否像完整/半完整单位名（用于句号→顿号）。"""
+    t = re.sub(r"\s+", "", seg or "")
+    if len(t) < 4:
+        return False
+    if _ORG_TAIL_RE.search(t):
+        return True
+    if _ORG_HINT_RE.search(t) and len(t) >= 6:
+        return True
+    return False
+
+
+def _fix_drafter_list_periods(s: str) -> str:
+    """处理名单中的句号：规范句末截断；OCR 把顿号认成 。 时改为 、。
+
+    规范：本文件起草单位：A、B、C。 → 取到句末 。
+    OCR 脏：A。B。中国…C → 中间 。 当顿号
+    残渣：…（有限合伙）。究院有限公司 → 在 。 处截断，丢掉后半残片
+    """
+    if not s or not re.search(r"[。．]", s):
+        return s
+    parts = re.split(r"([。．])", s)
+    out: list[str] = []
+    i = 0
+    while i < len(parts):
+        chunk = parts[i]
+        if i + 1 >= len(parts):
+            out.append(chunk)
+            break
+        # punct = parts[i + 1]  # 。 or ．
+        nxt = parts[i + 2] if i + 2 < len(parts) else ""
+        left = chunk.rstrip()
+        right = nxt.lstrip()
+
+        # 句末：后面为空
+        if not right:
+            out.append(chunk)
+            break
+        # 句末：后面进入起草人/历次版本/章节等
+        if _DRAFTER_VALUE_STOP_RE.match(right) or re.match(
+            rf"{_DRAFTER_PERSON_LABEL}", right
+        ):
+            out.append(chunk)
+            break
+        # 残渣粘连：。（有限合伙）。究院… / 。限公司…
+        if _DRAFTER_PERIOD_RESIDUE_RE.match(right):
+            out.append(chunk)
+            break
+        # 名单中间：左段已是单位尾，或右段像下一单位 → 。 当顿号
+        if _looks_like_drafter_org_segment(left) or _DRAFTER_NEXT_ORG_START_RE.match(
+            right
+        ) or _looks_like_drafter_org_segment(right):
+            out.append(chunk)
+            out.append("、")
+            i += 2
+            continue
+        # 其余保守截断（避免把正文吞进名单）
+        out.append(chunk)
+        break
+    return "".join(out)
 
 
 def normalize_drafter(raw: str, *, org_only: bool = False) -> str:
@@ -1783,10 +2220,12 @@ def normalize_drafter(raw: str, *, org_only: bool = False) -> str:
     # 统一分隔符；再拆「和/及/以及」
     s = s.replace("，", "、").replace(",", "、").replace("：", "、").replace(":", "、")
     s = _split_drafter_connectors(s)
+    # 先愈合折行空白，再按空格拆多单位
+    s = _heal_drafter_linebreak_gaps(s)
     # 空格分隔的多单位：「…办公室 江苏省…总站 黄河…物资处」
     s = _split_space_separated_orgs(s)
-    # OCR 句号后粘连残渣：「…（有限合伙）。究院有限公司」
-    s = re.sub(r"[。．].*$", "", s)
+    # 句号：名单中间 OCR 顿号 → 、；真正句末 / 残渣 → 截断
+    s = _fix_drafter_list_periods(s)
     # 折行截断的「（有限合」补全
     s = s.replace("（有限合、", "（有限合伙）、")
     s = re.sub(r"（有限合(?=、|$)", "（有限合伙）", s)
@@ -1805,7 +2244,7 @@ def normalize_drafter(raw: str, *, org_only: bool = False) -> str:
     # 去掉末尾句读与尾「等」
     s = s.strip().strip("。；;．.")
     s = re.sub(r"等{1,2}$", "", s)
-  # 折行残片：「烟台」与「长 裕玻璃…」被顿号误切开时合并
+    # 折行残片：「烟台」与「长 裕玻璃…」被顿号误切开时合并
     raw_parts = [p.strip() for p in s.split("、") if p.strip()]
     merged_parts: list[str] = []
     i = 0
@@ -1865,7 +2304,7 @@ def normalize_drafter(raw: str, *, org_only: bool = False) -> str:
             keep.append(p)
             total += add
         out = "、".join(keep)
-    return out
+    return repair_false_split_drafter(out)
 
 
 def _union_drafter_names(*raw_chunks: str) -> str:
@@ -1896,10 +2335,14 @@ def _union_drafter_names(*raw_chunks: str) -> str:
         near = [c for sc, c in scored if sc >= best_score - 3 and sc >= 6]
         if len(near) <= 1 or best_score >= (scored[1][0] + 6 if len(scored) > 1 else 0):
             return normalize_drafter(best_chunk, org_only=True)
-    # 分数接近时再合并，但做近重复去重
+    # 分数接近时再合并，但做近重复去重；负分脏段一律丢弃
     seen: set[str] = set()
     merged: list[str] = []
-    for _sc, chunk in sorted(scored, key=lambda x: -x[0]):
+    for sc, chunk in sorted(scored, key=lambda x: -x[0]):
+        if sc < 0:
+            continue
+        if sc < best_score - 3:
+            break
         norm = normalize_drafter(chunk, org_only=True)
         for name in norm.split("、"):
             if name and name not in seen:
@@ -1928,6 +2371,9 @@ def _extract_labeled_drafter_region(blob: str) -> str:
     for m in re.finditer(
         rf"{_DRAFTER_JOIN_LABEL}{_DRAFTER_AFTER_LABEL}([\s\S]*?)"
         rf"(?={_DRAFTER_PERSON_LABEL}|"
+        rf"{_DRAFTER_MAIN_LABEL}|"
+        rf"{_DRAFTER_JOIN_LABEL}|"
+        rf"{_DOC_REF}由|"
         rf"{_DOC_REF}首次发布|"
         r"\n#{1,6}\s|"
         r"$)",
@@ -2269,7 +2715,8 @@ _DRAFTER_LINE_CONT_RE = re.compile(
 _ORG_TAIL_RE = re.compile(
     r"(?:有限责任公司|股份有限公司|有限公司|股份公司|集团有限公司|集团|"
     r"研究院|研究所|设计院|研究总院|大学|学院|中心|总院|"
-    r"协会|学会|局|厂|公司|司|队|站|所|院|心)$"
+    r"协会|学会|联盟|局|厂|公司|司|队|站|所|院|心|银行|银联|"
+    r"中心支行|分行|支行)$"
 )
 
 
@@ -2362,13 +2809,22 @@ def _recover_branch_suffixes(drafter: str, text: str) -> str:
     parts = [p for p in drafter.split("、") if p]
     out: list[str] = []
     for p in parts:
-        if re.search(r"(?:分公司|分行|分院|办事处)$", p):
+        if re.search(r"(?:分公司|分行|分院|办事处|中心支行|支行)$", p):
+            out.append(p)
+            continue
+        # 「中国人民银行」等总行不要粘成「…广州分行」——分行通常已在名单中单列
+        if p.endswith(("银行", "银联")):
             out.append(p)
             continue
         # 完整前缀匹配
         m = re.search(re.escape(p) + r"([\u4e00-\u9fff]{1,12}分(?:公司|行|院|处))", flat)
         if m:
-            out.append(p + m.group(1))
+            longer = p + m.group(1)
+            # 更长名已是独立条目时，保留短名（总公司）与分行并存
+            if longer in parts:
+                out.append(p)
+            else:
+                out.append(longer)
             continue
         # OCR 丢首字：「上海地铁…」原文成「海地铁…通号分公司」
         if len(p) >= 6:
@@ -2377,7 +2833,11 @@ def _recover_branch_suffixes(drafter: str, text: str) -> str:
                 flat,
             )
             if m2:
-                out.append(p + m2.group(1))
+                longer = p + m2.group(1)
+                if longer in parts:
+                    out.append(p)
+                else:
+                    out.append(longer)
                 continue
         out.append(p)
     return "、".join(_dedupe_near_orgs(out))
