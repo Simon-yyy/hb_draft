@@ -16,15 +16,19 @@ import re
 import sys
 from pathlib import Path
 
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
 # 数值范围/比较运算符正则
 # 例: ≥315  ≤ 0.5%  3.0～5.0  315±5  不小于315  不大于0.5
 _NUM = r"-?\d+(?:\.\d+)?"
-# 比较：>= >= ≤ <= >= 不小于 不少于 不大于 不多于  最大不超过 至多 至少 最小不低于
+# 比较：>= >= ≤ <= >= 不小于 不少于 不大于 不多于  最大不超过 至多 至少 最小不低于 不低于 达到 应达到
 _OP_PATTERNS = [
-    (r"(?:≥|>=|≧|不小于|不少于|至少|最小不低于|最低不少于)\s*(" + _NUM + r")\s*(%[a-zA-Zµμ℃°]*/?(?:[a-zA-Z\u4e00-\u9fff]*))?", "≥"),
+    (r"(?:≥|>=|≧|不小于|不少于|至少|最小不低于|最低不少于|不低于|达到|应达到)\s*(" + _NUM + r")\s*(%[a-zA-Zµμ℃°]*/?(?:[a-zA-Z\u4e00-\u9fff]*))?", "≥"),
     (r"(?:≤|<=|≦|不大于|不多于|至多|最大不超过|最高不超过|不超过)\s*(" + _NUM + r")\s*(%[a-zA-Zµμ℃°]*/?(?:[a-zA-Z\u4e00-\u9fff]*))?", "≤"),
-    # 范围：明确范围符 ~～至（任意数字），或两端均带小数的连字符范围（排除型号 3.2-1）
-    (r"(" + _NUM + r")\s*[~～至]\s*(" + _NUM + r")\s*(%[a-zA-Zµμ℃°]*/?(?:[a-zA-Z\u4e00-\u9fff]*))?", "~"),
+    # 范围：明确范围符 ~～至（任意数字），支持前后带单位，或两端均带小数的连字符范围（排除型号 3.2-1）
+    (r"(" + _NUM + r")\s*(?:%|[a-zA-Zµμ℃°]+)?\s*[~～至]\s*(" + _NUM + r")\s*(%[a-zA-Zµμ℃°]*/?(?:[a-zA-Z\u4e00-\u9fff]*))?", "~"),
     (r"(\d+\.\d+)\s*[-—]\s*(\d+\.\d+)\s*([a-zA-Zµμ%℃°]+)?", "~"),
     (r"(" + _NUM + r")\s*±\s*(" + _NUM + r")\s*(%[a-zA-Zµμ℃°]*/?(?:[a-zA-Z\u4e00-\u9fff]*))?", "±"),
     (r"=\s*(" + _NUM + r")\s*(%[a-zA-Zµμ℃°]*/?(?:[a-zA-Z\u4e00-\u9fff]*))?", "="),
@@ -192,6 +196,88 @@ def find_indicator_table(table):
     return (name_idx, value_idx, method_idx, op_in_name)
 
 
+def _extract_eval_table(t, data, source_quality):
+    """从综合评价表/评分表中扫描含有明确数值指标的单元格。"""
+    results = []
+    section = t.get("section_id", "") or _section_for_table(data, t)
+    title = t.get("title", "")
+    loc = title[:20] if title else f"p{t.get('page','')}"
+    header = t.get("header", [])
+    rows = t.get("rows", [])
+    method_col = None
+    for i, h in enumerate(header):
+        if re.search(r"方法|依据|方式", str(h)):
+            method_col = i
+            break
+
+    cur_cat = ""
+    cur_subcat = ""
+    for r in rows:
+        # 跟踪继承当前一级大类与二级分项
+        c0 = str(r[0]).strip() if len(r) > 0 else ""
+        c1 = str(r[1]).strip() if len(r) > 1 else ""
+        if c0 and len(c0) <= 8 and not c0.isdigit():
+            cur_cat = c0
+        if c1 and len(c1) <= 8 and not c1.isdigit():
+            cur_subcat = c1
+
+        method = str(r[method_col]).strip() if (method_col is not None and method_col < len(r)) else ""
+        for c in r:
+            text = str(c).strip()
+            if not text or len(text) < 4:
+                continue
+            for sent in re.split(r"[，,。；;\n]", text):
+                if not re.search(r"[≥≤≦≧±]|不小于|不少于|至少|不低于|达到|不大于|不多于|不超过", sent):
+                    continue
+                for pat, op in _OP_PATTERNS:
+                    for m in re.finditer(pat, sent):
+                        pre = sent[:m.start()].strip()
+                        pre = re.sub(r"(应|宜|需|必须)$", "", pre).strip()
+                        words = re.findall(r"[\u4e00-\u9fffA-Za-z0-9（）()]{2,15}", pre)
+                        if not words:
+                            continue
+                        name = words[-1].strip()
+                        # 智能规范化常见指标名
+                        if "普及率" in pre:
+                            name = "节水型器具普及率"
+                        elif "漏失率" in pre:
+                            name = "用水器具漏失率"
+                        elif "产水率" in pre:
+                            name = "净化水设备产水率"
+                        else:
+                            name = re.sub(r"^(应|需|宜|分别|要求|重点评价的|各用水环节重点评价的|环节重点评价的)", "", name).strip()
+
+                        if not _is_valid_indicator_name(name):
+                            continue
+
+                        # 注入分项前缀以形成语义完整的全称
+                        prefix = cur_subcat or cur_cat
+                        full_name = f"{prefix}-{name}" if prefix and prefix not in name else name
+
+                        g = m.groups()
+                        unit = _clean_unit((g[-1] or ""))
+                        if op in ("≥", "≤", "="):
+                            lo = float(g[0])
+                            pv = {"op": op, "lower": lo, "upper": None}
+                        elif op == "~":
+                            pv = {"op": op, "lower": float(g[0]), "upper": float(g[1])}
+                        else:
+                            base, tol = float(g[0]), float(g[1])
+                            pv = {"op": "±", "lower": base - tol, "upper": base + tol}
+                        results.append({
+                            "category": cur_cat or "评价指标",
+                            "sub_category": cur_subcat,
+                            "indicator_name": full_name,
+                            "value": sent[m.start():m.end()].strip(),
+                            "unit": unit or "%",
+                            "op": pv["op"], "lower": pv["lower"], "upper": pv["upper"],
+                            "test_method": method,
+                            "section": section, "source_type": "table", "source_loc": loc,
+                            **({"source_quality_status": source_quality} if source_quality else {}),
+                        })
+    return results
+
+
 def _extract_horizontal_table(table, data):
     """横向指标表抽取：指标作为列(列头含运算符/单位)，数据行是值。
     如列头 ['产品名称','维生素Emg/kg ≥','水分% ≤']，每行一个产品的指标值。
@@ -295,6 +381,9 @@ def extract_from_tables(data):
             continue
         cols = find_indicator_table(t)
         if not cols:
+            eval_inds = _extract_eval_table(t, data, source_quality)
+            if eval_inds:
+                results.extend(eval_inds)
             continue
         name_idx, value_idx, method_idx, op_in_name = cols
         section = t.get("section_id", "") or _section_for_table(data, t)

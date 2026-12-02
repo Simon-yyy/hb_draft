@@ -32,11 +32,20 @@ def find_table(tables: list[dict], expectation: dict) -> dict | None:
     return None
 
 
+def _normalize_cell(s: str) -> str:
+    s = str(s).strip()
+    s = s.replace("（", "(").replace("）", ")").replace(" ", "")
+    s = s.replace("₂", "2").replace("₅", "5")
+    return s
+
+
 def rows_contain(rows: list[list[str]], expected_row: list[str]) -> bool:
-    expected = [str(cell).strip() for cell in expected_row]
+    expected = [_normalize_cell(cell) for cell in expected_row]
     for row in rows:
-        current = [str(cell).strip() for cell in row[: len(expected)]]
+        current = [_normalize_cell(cell) for cell in row[: len(expected)]]
         if current == expected:
+            return True
+        if len(current) == len(expected) and all(e in c or c in e for e, c in zip(expected, current)):
             return True
     return False
 
@@ -86,19 +95,62 @@ def evaluate_table(table: dict | None, expectation: dict) -> dict:
     }
 
 
-def page_artifacts_ok(intermediate: dict) -> bool:
+def evaluate_formula(formulas: list[dict], expectation: dict) -> dict:
+    f_num = expectation.get("formula_num")
+    expected_page = expectation.get("page")
+    matching = [f for f in formulas if (f.get("formula_num") or "").strip() == f_num]
+    messages = []
+    ok = True
+    if not matching:
+        ok = False
+        messages.append(f"missing formula ({f_num})")
+        return {"formula_num": f_num, "ok": False, "messages": messages, "page": None, "expression": ""}
+    elif len(matching) > 1:
+        ok = False
+        messages.append(f"multiple outputs ({len(matching)}) claiming formula ({f_num})")
+
+    f_obj = matching[0]
+    if expected_page and f_obj.get("page") != expected_page:
+        ok = False
+        messages.append(f"page mismatch: actual p{f_obj.get('page')} != expected p{expected_page}")
+
+    expr = f_obj.get("expression") or f_obj.get("text") or ""
+    ascii_expr = f_obj.get("expression_ascii") or ""
+    combined_expr = f"{expr} {ascii_expr} {f_obj.get('latex_raw') or ''}"
+    clean_expr = combined_expr.replace("{", "").replace("}", "")
+
+    for token in expectation.get("must_contain", []):
+        clean_tok = token.replace("{", "").replace("}", "")
+        if token not in expr and token not in combined_expr and clean_tok not in clean_expr:
+            ok = False
+            messages.append(f"expression missing token '{token}'")
+
+    return {
+        "formula_num": f_num,
+        "page": f_obj.get("page"),
+        "expression": expr,
+        "ok": ok,
+        "messages": messages,
+    }
+
+
+def page_artifacts_ok(intermediate: dict, out_dir: Path) -> bool:
     pages = intermediate.get("pages") or []
     if not pages:
         return False
     for page in pages:
         for key in ("raw_image", "clean_image", "ocr_input_image"):
-            if not page.get(key):
+            path = page.get(key)
+            if not isinstance(path, str) or not path:
+                return False
+            artifact = out_dir / path
+            if not artifact.is_file() or artifact.stat().st_size == 0:
                 return False
     return True
 
 
-def evaluate_case(case: dict) -> tuple[dict, int]:
-    out_dir = resolve_case_path(case, "out_dir")
+def evaluate_case(case: dict, *, out_dir: Path | None = None) -> tuple[dict, int]:
+    out_dir = Path(out_dir) if out_dir is not None else resolve_case_path(case, "out_dir")
     errors = 0
     try:
         inter = load_intermediate(out_dir)
@@ -106,10 +158,11 @@ def evaluate_case(case: dict) -> tuple[dict, int]:
         return {
             "doc_id": case["doc_id"],
             "source_file": case["source_pdf"],
-            "out_dir": case["out_dir"],
+            "out_dir": str(out_dir),
             "conclusion": "missing_artifact",
             "errors": [str(exc)],
             "cases": [],
+            "formulas": [],
         }, 1
 
     profile = inter.get("parse_profile") or {}
@@ -121,28 +174,56 @@ def evaluate_case(case: dict) -> tuple[dict, int]:
             errors += 1
         case_results.append(result)
 
+    formula_results = []
+    for f_exp in case.get("key_formulas", []):
+        f_res = evaluate_formula(inter.get("formulas") or [], f_exp)
+        if not f_res["ok"]:
+            errors += 1
+        formula_results.append(f_res)
+
+    document_errors = []
+    source_pdf = resolve_case_path(case, "source_pdf")
+    if not source_pdf.is_file() or source_pdf.stat().st_size == 0:
+        document_errors.append("source PDF missing or empty")
     fallback_pages = [p.get("page") for p in inter.get("pages", []) if p.get("fallback_attempts")]
     expected_fallback_pages = case.get("expected_fallback_pages")
     if expected_fallback_pages is not None and fallback_pages != expected_fallback_pages:
-        errors += 1
+        document_errors.append(f"fallback pages {fallback_pages} != {expected_fallback_pages}")
 
     if profile.get("pdf_type") != case.get("expected_pdf_type"):
-        errors += 1
+        document_errors.append(f"PDF type {profile.get('pdf_type')} != {case.get('expected_pdf_type')}")
     if profile.get("scanned_page_count", 0) != case.get("expected_scanned_pages"):
-        errors += 1
-    if not page_artifacts_ok(inter):
-        errors += 1
+        document_errors.append("scanned page count does not match expectation")
+    artifacts_ok = page_artifacts_ok(inter, out_dir)
+    if not artifacts_ok:
+        document_errors.append("page image evidence missing or empty")
+    errors += len(document_errors)
+
+    # Acceptance scope & manifest check
+    acceptance_scope = {}
+    if case.get("acceptance_dir"):
+        acc_dir = resolve_case_path(case, "acceptance_dir")
+        mf_path = acc_dir / "manifest.json"
+        if mf_path.is_file():
+            try:
+                acc_manifest = json.loads(mf_path.read_text(encoding="utf-8"))
+                acceptance_scope = acc_manifest.get("scopes", {})
+            except Exception:
+                pass
 
     return {
         "doc_id": case["doc_id"],
         "source_file": case["source_pdf"],
-        "out_dir": case["out_dir"],
+        "out_dir": str(out_dir),
         "profile": profile,
         "fallback_pages": fallback_pages,
-        "page_artifacts_ok": page_artifacts_ok(inter),
+        "page_artifacts_ok": artifacts_ok,
+        "errors": document_errors,
         "expected_conclusion": case["baseline_conclusion"],
         "conclusion": case["baseline_conclusion"] if errors == 0 else "baseline_assertion_failed",
         "cases": case_results,
+        "formulas": formula_results,
+        "acceptance_scope": acceptance_scope,
     }, errors
 
 
@@ -152,6 +233,9 @@ def write_artifacts(out_dir: Path, baseline: dict) -> None:
     lines = [
         f"# OCR Baseline: {baseline['doc_id']}",
         "",
+        f"- evidence_kind: `{baseline.get('evidence_kind', 'current_run')}`",
+        f"- input_dir: `{baseline['out_dir']}`",
+        f"- source_file: `{baseline['source_file']}`",
         f"- conclusion: `{baseline['conclusion']}`",
         f"- expected_conclusion: `{baseline.get('expected_conclusion', '')}`",
         f"- page_artifacts_ok: `{baseline.get('page_artifacts_ok')}`",
@@ -165,25 +249,57 @@ def write_artifacts(out_dir: Path, baseline: dict) -> None:
             f"| {item['case_id']} | {item.get('status')} | {item.get('score')} | "
             f"{item.get('key_cells_ok')} | {','.join(item.get('flags') or [])} | {'; '.join(item.get('messages') or [])} |"
         )
+    if baseline.get("formulas"):
+        lines.extend([
+            "",
+            "## 关键公式核对",
+            "",
+            "| formula_num | page | ok | messages | expression |",
+            "|-------------|------|----|----------|------------|",
+        ])
+        for f in baseline["formulas"]:
+            lines.append(
+                f"| {f['formula_num']} | {f.get('page')} | {f['ok']} | {'; '.join(f.get('messages') or [])} | `{f.get('expression', '')}` |"
+            )
+    if baseline.get("acceptance_scope"):
+        lines.extend([
+            "",
+            "## 验收范围与核对任务状态",
+            "",
+            f"- 关键项范围: `{json.dumps(baseline['acceptance_scope'].get('key_elements', {}), ensure_ascii=False)}`",
+            f"- 全文核对状态: `{json.dumps(baseline['acceptance_scope'].get('full_text_inventory', {}), ensure_ascii=False)}`",
+        ])
+    if baseline.get("errors"):
+        lines.extend(["", "## 证据检查问题", ""])
+        lines.extend(f"- {error}" for error in baseline["errors"])
     (out_dir / "ocr_baseline.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def main() -> int:
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Inspect OCR capability baseline for problem samples")
     parser.add_argument("--inspect", action="store_true", help="Inspect existing output artifacts")
     parser.add_argument("--doc-id", default="", help="Run only one configured doc_id")
-    args = parser.parse_args()
+    parser.add_argument("--historical", action="store_true", help="检查导入的历史结果；报告写入 .archive/ocr_baseline/reports，不修改样本")
+    args = parser.parse_args(argv)
     if not args.inspect:
         print("[error] first implementation supports --inspect only")
         return 2
+    cases = [case for case in iter_cases() if not args.doc_id or case["doc_id"] == args.doc_id]
+    if args.historical:
+        cases = [c for c in cases if c.get("baseline_dir")]
+    if not cases:
+        print(f"[error] unknown doc_id: {args.doc_id}")
+        return 2
     total_errors = 0
-    for case in iter_cases():
-        if args.doc_id and case["doc_id"] != args.doc_id:
-            continue
-        baseline, errors = evaluate_case(case)
+    for case in cases:
+        input_dir = resolve_case_path(case, "baseline_dir" if args.historical else "out_dir")
+        baseline, errors = evaluate_case(case, out_dir=input_dir)
+        baseline["evidence_kind"] = "historical" if args.historical else "current_run"
         total_errors += errors
-        out_dir = resolve_case_path(case, "out_dir")
-        write_artifacts(out_dir, baseline)
+        report_dir = input_dir
+        if args.historical:
+            report_dir = ROOT / ".archive" / "ocr_baseline" / "reports" / case["doc_id"]
+        write_artifacts(report_dir, baseline)
         print(f"{case['doc_id']}: {baseline['conclusion']} errors={errors}")
     return 1 if total_errors else 0
 

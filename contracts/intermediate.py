@@ -16,7 +16,7 @@ intermediate.json 的类型契约（pydantic 模型）。
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 
 # ---------- Enum：quality.status 的 4 个合法值 ----------
@@ -66,6 +66,14 @@ class RepairAction(str, Enum):
     EMPTY_ROW_DROP = "empty_row_drop"
     EMPTY_COL_DROP = "empty_col_drop"
     ROW_WIDTH_NORMALIZE = "row_width_normalize"
+    ROWSPAN_MERGE = "rowspan_merge"
+    ROWSPAN_EXPAND = "rowspan_expand"
+    GEOMETRY_RECONSTRUCT = "geometry_reconstruct"
+    RESCUE_DROPPED_SUBHEADER = "rescue_dropped_subheader"
+    FIX_INVERTED_TWOROW = "fix_inverted_tworow"
+    LIFT_SUBMERGED_HEADER = "lift_submerged_header"
+    TRUNCATE_OVERFLOW_ROWSPAN = "truncate_overflow_rowspan"
+    TRUNCATE_ROWS = "truncate_rows"
 
 
 # ---------- TableStructure：表格结构（后续项 D）----------
@@ -81,7 +89,29 @@ class TableStructure(BaseModel):
     col_count: int = 0
     source: Optional[StructureSource] = None
     repair_applied: list[RepairAction] = []
+    table_bbox: Optional[list[float]] = None
+    page: int = 0
+    fragments: list[dict] = []
+    render_html: Optional[str] = None
     model_config = {"extra": "allow"}
+
+    @field_validator("repair_applied", mode="before")
+    @classmethod
+    def _normalize_repair_actions(cls, v):
+        if isinstance(v, list):
+            res = []
+            for x in v:
+                if isinstance(x, str):
+                    if x.startswith("truncate_overflow_rowspan"):
+                        res.append(RepairAction.TRUNCATE_OVERFLOW_ROWSPAN)
+                    elif x.startswith("truncate_rows"):
+                        res.append(RepairAction.TRUNCATE_ROWS)
+                    else:
+                        res.append(x)
+                else:
+                    res.append(x)
+            return res
+        return v
 
 
 # ---------- TableFallback：表格兜底元数据（后续项 D）----------
@@ -112,6 +142,8 @@ class Table(BaseModel):
     header: list = []
     rows: list = []
     raw_html: str = ""
+    render_html: str = ""
+    notes: Optional[str] = ""
     quality: Optional[TableQuality] = None
     structure: TableStructure = TableStructure()
     fallback: Optional[TableFallback] = None
@@ -137,6 +169,60 @@ class Table(BaseModel):
         return False
 
 
+# ---------- Enum：Formula 相关合法枚举值（升级方案 5.1）----------
+class FormulaKind(str, Enum):
+    """公式类别：独立展示公式、行内数学、表格内数学。"""
+    DISPLAY = "display"
+    INLINE = "inline"
+    TABLE = "table"
+
+
+class FormulaRecognitionStatus(str, Enum):
+    """公式识别状态。"""
+    NOT_RUN = "not_run"
+    SUCCEEDED = "succeeded"
+    NEEDS_REVIEW = "needs_review"
+    FAILED = "failed"
+
+
+class FormulaVerificationStatus(str, Enum):
+    """公式核验状态。"""
+    NOT_REVIEWED = "not_reviewed"
+    VERIFIED = "verified"
+    REJECTED = "rejected"
+
+
+# ---------- Formula：公式结构化契约（升级方案 5.1）----------
+class Formula(BaseModel):
+    """intermediate.json 中的公式项契约。
+
+    保持现有 id/page/bbox/text/expression/formula_num/image_path/status 字段兼容，
+    新增字段提供默认值以支持历史样本平滑读取。
+    """
+    id: str = ""
+    page: int = 1
+    bbox: list[float] = []
+    text: str = ""
+    expression: str = ""
+    latex_raw: Optional[str] = None
+    formula_num: str = ""
+    kind: FormulaKind = FormulaKind.DISPLAY
+    image_path: str = ""
+    status: str = "pending_review"  # 保持旧 status 兼容
+    recognition_status: FormulaRecognitionStatus = FormulaRecognitionStatus.NOT_RUN
+    verification_status: FormulaVerificationStatus = FormulaVerificationStatus.NOT_REVIEWED
+    variable_refs: list[str] = []
+    recognizer: Optional[str] = None
+    model_fingerprint: Optional[str] = None
+    confidence: Optional[float] = None
+    source_image: Optional[str] = None
+    source_dpi: Optional[int] = None
+    source_transform: Optional[dict] = None
+    image_crop_failed: Optional[bool] = False
+
+    model_config = {"extra": "allow"}
+
+
 # ---------- IntermediateDocument：顶层薄壳（T1，13 个 key 全声明）----------
 class IntermediateDocument(BaseModel):
     """intermediate.json 顶层契约（薄壳）。
@@ -145,6 +231,8 @@ class IntermediateDocument(BaseModel):
     （未建模，待后续候选全量类型化）。声明全部 13 个 key 让顶层改名被拦 + IDE 可补全。
     """
     schema_version: Optional[str] = None     # 无文档但 parse 写 "2.0"
+    source_evidence_version: int = 1         # 新版证据契约
+    source_sha256: Optional[str] = None      # 源 PDF SHA-256
     doc_id: str = ""
     source_file: str = ""
     parsed_at: str = ""
@@ -152,10 +240,19 @@ class IntermediateDocument(BaseModel):
     sections: list[dict] = []                # 未建模
     tables: list[Table] = []                 # 强类型（含 quality）
     figures: list[dict] = []                 # 未建模
+    formulas: list[Formula] = []             # 强类型公式契约 (CR-05 + 方案 5.1)
     references: dict = {}                    # 未建模（对象 {list, section_id}）
     full_text: str = ""
     parse_profile: dict = {}                 # 无文档但声明 key（立案）
     pages: list[dict] = []                   # 无文档但声明 key（立案）
     page_count: int = 0                      # 无文档但 parse 写
+    source_page_count: int = 0               # 源 PDF 物理总页数 (CR-02)
+    requested_pages: list[int] = []          # 请求处理的页集合 (CR-02)
+    processed_pages: list[int] = []          # 实际处理的页集合 (CR-02)
+    successful_pages: list[int] = []         # 成功含有内容块的页集合 (CR-02)
+    failed_pages: list[int] = []             # 解析失败页集合 (CR-02)
+    blank_pages: list[int] = []              # 确认为物理空白的页集合 (CR-02)
+    fidelity_mode: Optional[str] = None      # source_faithful / partial_unverified / legacy_unverified
+    quality_report: Optional[dict] = None    # 转换质量汇总报告 (方案 5.3)
 
     model_config = {"extra": "allow"}

@@ -27,11 +27,13 @@ def profile_page(page, page_no: int) -> dict:
       }
     """
     # 文字层（born_digital 有真实文字层；扫描件通常为空或为乱码 CID）
+    txt = ""
     try:
         txt = page.get_text("text") or ""
     except Exception:
         txt = ""
     pdf_text_length = len("".join(txt.split()))
+    is_wm_only = is_watermark_only_text(txt)
 
     # 图片
     try:
@@ -65,6 +67,7 @@ def profile_page(page, page_no: int) -> dict:
         "page_height": round(page_height, 1),
         "is_full_page_image": is_full_page_image,
         "is_inset_scan": is_inset_scan,
+        "is_watermark_only_text": is_wm_only,
         "content_clip": content_clip,
     }
 
@@ -215,24 +218,43 @@ def _is_full_page_image(page, image_count: int, page_width: float, page_height: 
         return False
 
 
+def is_watermark_only_text(text: str) -> bool:
+    """检测文字层是否仅包含促销/软件水印（如 PDF-XChange Viewer、豆丁等），而非真实正文 (CR-13)。"""
+    if not text:
+        return False
+    s = "".join(text.split())
+    if not s:
+        return False
+    lower_s = s.lower()
+    wm_keywords = ["pdf-xchange", "docin", "book118", "taodocs", "max.book118", "原创力文档", "豆丁", "道客巴巴"]
+    if any(kw in lower_s for kw in wm_keywords):
+        if len(s) < 200:
+            return True
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) >= 2 and len(set(lines)) == 1 and len(lines[0]) < 80:
+        return True
+    return False
+
+
 def classify_pdf(page_profiles: list) -> str:
     """根据逐页画像判定文档类型。
 
     born_digital：多数页面有有效文字层且非整页图。
-    scanned：多数页面文字层为空且整页图（或缩心扫描）。
+    scanned：多数页面文字层为空（或仅为促销水印）且整页图（或缩心扫描）。
     hybrid：两类混合。
     """
     if not page_profiles:
         return "born_digital"
     n = len(page_profiles)
-    scanned_pages = sum(
-        1 for p in page_profiles
-        if p.get("pdf_text_length", 0) == 0 and (
-            p.get("is_full_page_image") or p.get("is_inset_scan")
-        )
-    )
+
+    def _is_scanned_page(p):
+        has_no_real_text = (p.get("pdf_text_length", 0) == 0) or p.get("is_watermark_only_text", False)
+        return has_no_real_text and (p.get("is_full_page_image") or p.get("is_inset_scan"))
+
+    scanned_pages = sum(1 for p in page_profiles if _is_scanned_page(p))
     digital_pages = sum(1 for p in page_profiles
                         if p.get("pdf_text_length", 0) > 50
+                        and not p.get("is_watermark_only_text", False)
                         and not p.get("is_full_page_image")
                         and not p.get("is_inset_scan"))
     scan_ratio = scanned_pages / n
@@ -256,5 +278,6 @@ def build_parse_profile(page_profiles: list, *, default_dpi: int = 180,
         "quality_gate_enabled": quality_gate_enabled,
         "page_count": len(page_profiles),
         "scanned_page_count": sum(1 for p in page_profiles
-                                  if p.get("pdf_text_length", 0) == 0 and p.get("is_full_page_image")),
+                                  if ((p.get("pdf_text_length", 0) == 0 or p.get("is_watermark_only_text", False))
+                                      and p.get("is_full_page_image"))),
     }

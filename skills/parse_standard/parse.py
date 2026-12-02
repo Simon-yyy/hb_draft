@@ -18,11 +18,23 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from corelib import pdf_render
 from corelib.llm_client import vision_json
 from skills.parse_standard import prompts
 from skills.parse_standard.assemble import assemble
+from corelib.cache_manifest import (
+    compute_file_sha256,
+    build_config_signature,
+    validate_and_sync_cache,
+    load_cache_manifest,
+    update_page_cache_status,
+)
 
 try:
     from corelib.mem_limit import apply_address_space_limit_gb
@@ -38,7 +50,7 @@ def parse_pages(pdf_path, out_dir, *, start=1, end=None, dpi=180,
                 fallback_dpi=260, enable_scan_fallback=True,
                 enable_vision_fallback=False, enable_preface_recover=True,
                 preface_dpi=280, enable_cover_date_recover=True,
-                cover_date_dpi=300):
+                cover_date_dpi=300, formula_mode="off", formula_model_dir=None):
     """渲染并逐页识别。engine: 'paddle'(本地GPU) 或 'vision'(视觉API)。
 
     证据保全（M1+）：原始渲染图只写一次到 pages/raw/，永不被清洗覆盖；
@@ -77,6 +89,34 @@ def parse_pages(pdf_path, out_dir, *, start=1, end=None, dpi=180,
             f"(target_side≤{dpi_info.get('target_max_side')})",
             flush=True,
         )
+
+    # 缓存清单校验与隔离 (CR-01: 绑定源文件 SHA-256 与处理版本)
+    from corelib.cache_manifest import (
+        compute_file_sha256,
+        build_config_signature,
+        validate_and_sync_cache,
+        load_cache_manifest,
+        update_page_cache_status,
+    )
+    source_sha256 = compute_file_sha256(pdf_path)
+    expected_sig = build_config_signature(
+        source_sha256,
+        engine=engine,
+        model=model,
+        dpi=dpi,
+        fallback_dpi=fallback_dpi,
+        rm_watermark=rm_watermark,
+        formula_mode=formula_mode,
+        formula_model_dir=formula_model_dir,
+    )
+    cache_valid, cache_reason = validate_and_sync_cache(
+        pages_dir,
+        expected_sig,
+        isolate_on_mismatch=(not page_only),
+    )
+    if not cache_valid:
+        print(f"[cache_manifest] 缓存已同步/隔离重置 (原因: {cache_reason})", flush=True)
+
     # 1) 渲染到 pages/raw/ 并采集 PDF 画像（raw 永不被覆盖）
     raw_pages, page_profiles = pdf_render.render_pdf_to_versions(
         pdf_path, out_dir, dpi=dpi,
@@ -145,36 +185,63 @@ def parse_pages(pdf_path, out_dir, *, start=1, end=None, dpi=180,
     if engine == "vision":
         recog = _make_vision_recognizer(model)
     else:
-        recog = _make_paddle_recognizer()
+        recog = _make_paddle_recognizer(formula_mode=formula_mode, formula_model_dir=formula_model_dir)
 
-    results = []
     total = len(png_pages)
     res_by_page = {}
-    for i, (pno, png) in enumerate(png_pages, 1):
+
+    def _process_single_page(item):
+        i, (pno, png) = item
         cache = os.path.join(pages_dir, f"page_{pno:04d}.json")
         if os.path.exists(cache) and not page_only:
-            print(f"[{i}/{total}] p{pno} cached")
-            r = json.load(open(cache, encoding="utf-8"))
-        else:
-            print(f"[{i}/{total}] p{pno} -> {engine} ...", flush=True)
-            try:
-                r = recog(png, pno)
-            except Exception as e:
-                print(f"  [warn] p{pno} 识别失败: {e}", file=sys.stderr)
-                r = {"page": pno, "blocks": [], "error": str(e)}
-            r.setdefault("page", pno)
-            if pno == 1 and engine == "paddle" and hasattr(recog, "engine"):
-                raw_png = next((p for pn, p in raw_pages if pn == pno), png)
+            manifest = load_cache_manifest(pages_dir)
+            cached_page_info = (manifest.get("pages") or {}).get(str(pno)) if manifest else None
+            if cached_page_info and cached_page_info.get("status") == "ok":
+                print(f"[{i}/{total}] p{pno} cached (manifest verified)", flush=True)
                 try:
-                    from skills.parse_standard.cover_header import supplement_cover_header
-                    r = supplement_cover_header(recog.engine, raw_png, r)
-                except Exception as e:
-                    print(f"  [warn] p{pno} 封面补扫失败: {e}", file=sys.stderr)
-            if not page_only:
-                with open(cache, "w", encoding="utf-8") as f:
-                    json.dump(r, f, ensure_ascii=False, indent=2)
-        res_by_page[pno] = r
-        results.append(r)
+                    with open(cache, encoding="utf-8") as f:
+                        return pno, json.load(f)
+                except Exception:
+                    pass
+        print(f"[{i}/{total}] p{pno} -> {engine} ...", flush=True)
+        try:
+            r = recog(png, pno)
+        except Exception as e:
+            print(f"  [warn] p{pno} 识别失败: {e}", file=sys.stderr, flush=True)
+            r = {"page": pno, "blocks": [], "error": str(e)}
+        r.setdefault("page", pno)
+        r.setdefault("source_dpi", dpi)
+        for b in r.get("blocks", []):
+            b.setdefault("source_dpi", dpi)
+        if pno == 1 and engine == "paddle" and hasattr(recog, "engine"):
+            raw_png = next((p for pn, p in raw_pages if pn == pno), png)
+            try:
+                from skills.parse_standard.cover_header import supplement_cover_header
+                r = supplement_cover_header(recog.engine, raw_png, r)
+            except Exception as e:
+                print(f"  [warn] p{pno} 封面补扫失败: {e}", file=sys.stderr, flush=True)
+        if not page_only:
+            with open(cache, "w", encoding="utf-8") as f:
+                json.dump(r, f, ensure_ascii=False, indent=2)
+            update_page_cache_status(pages_dir, pno, status="ok" if not r.get("error") else "error")
+        return pno, r
+
+    default_concurrency = "4" if (os.environ.get("OCR_HTTP_URLS") or os.environ.get("OCR_HTTP_URL")) else "1"
+    concurrency = int(os.environ.get("OCR_CONCURRENCY", default_concurrency))
+    indexed_pages = list(enumerate(png_pages, 1))
+
+    if concurrency > 1 and len(indexed_pages) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        print(f"[parse] 开启多线程并发识别：workers={concurrency}, 总页数={total}", flush=True)
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            for pno, r in pool.map(_process_single_page, indexed_pages):
+                res_by_page[pno] = r
+    else:
+        for item in indexed_pages:
+            pno, r = _process_single_page(item)
+            res_by_page[pno] = r
+
+    results = [res_by_page[pno] for pno, _ in png_pages]
 
     # 7) M5 扫描/失败页兜底编排：对扫描页或含失败表的页尝试高 DPI 重跑
     if enable_scan_fallback and not page_only:
@@ -217,6 +284,7 @@ def parse_pages(pdf_path, out_dir, *, start=1, end=None, dpi=180,
                     cache = os.path.join(pages_dir, f"page_{int(pno):04d}.json")
                     with open(cache, "w", encoding="utf-8") as f:
                         json.dump(pr, f, ensure_ascii=False, indent=2)
+                    update_page_cache_status(pages_dir, int(pno), status="ok", extra={"fallback": "preface_recover"})
         except Exception as e:
             print(f"[warn] 前言补扫失败: {e}", file=sys.stderr)
             results = [res_by_page[pno] for pno in sorted(res_by_page)]
@@ -255,23 +323,88 @@ def parse_pages(pdf_path, out_dir, *, start=1, end=None, dpi=180,
     return results, page_profiles, page_artifacts
 
 
-def _page_needs_fallback(res, profile):
-    """该页是否需要兜底重跑。
+def compute_page_quality_score(res: dict) -> float:
+    """计算页面解析结果的综合质量分（CR-10）。
 
-    判据：识别报错、blocks 为空（扫描页没识别到任何内容）、或整页图但表格识别疑似失败。
+    综合考量：
+    - 是否报错
+    - 结构化元素（标题、表格行列、公式）
+    - 字符有效量与过度碎片化惩罚
+    - 乱码与异常符号（\\ufffd 等）惩罚
     """
-    if res.get("error"):
+    if not res or res.get("error"):
+        return -1000.0
+
+    blocks = res.get("blocks", [])
+    if not blocks:
+        return 0.0
+
+    score = 0.0
+    total_chars = 0
+    fragment_blocks = 0
+    garbled_count = 0
+
+    for b in blocks:
+        t = (b.get("type") or "").lower()
+        txt = (b.get("text") or b.get("title") or "").strip()
+        txt_len = len(txt)
+        total_chars += txt_len
+
+        garbled_count += txt.count("\ufffd") + txt.count("??")
+        if txt_len < 3:
+            fragment_blocks += 1
+
+        if t in ("heading", "title"):
+            score += 5.0
+        elif t in ("paragraph", "text", "body"):
+            score += 3.0 if txt_len >= 10 else 1.0
+        elif t == "table":
+            score += 10.0
+            rows = b.get("rows") or []
+            if rows:
+                score += min(len(rows), 20) * 1.5
+        elif t in ("formula", "equation"):
+            score += 8.0
+        elif t == "figure":
+            score += 4.0
+
+    score += min(total_chars * 0.05, 50.0)
+    score -= garbled_count * 15.0
+
+    if len(blocks) > 15 and (total_chars / max(1, len(blocks))) < 5.0:
+        score -= 25.0
+    if fragment_blocks > 5:
+        score -= fragment_blocks * 2.0
+
+    return score
+
+
+def _page_needs_fallback(res, profile):
+    """该页是否需要兜底重跑（CR-10）。
+
+    判据：识别报错、blocks 为空、扫描页无正文、包含严重乱码或文字层与识别结果严重偏离。
+    """
+    if not res or res.get("error"):
         return True, "ocr_error"
     blocks = res.get("blocks", [])
     if not blocks:
         return True, "empty_blocks"
-    # 扫描页但完全没有表格/文字 block → 可能识别失败
+
+    full_t = "".join(b.get("text", "") for b in blocks)
+    if full_t.count("\ufffd") > 2:
+        return True, "garbled_characters"
+
     if profile and profile.get("is_full_page_image") and profile.get("pdf_text_length", 0) == 0:
         has_text = any(b.get("type") in ("paragraph", "heading", "table") and
                        (b.get("text") or b.get("title") or b.get("rows"))
                        for b in blocks)
         if not has_text:
             return True, "scan_page_no_content"
+
+    pdf_text_len = (profile or {}).get("pdf_text_length", 0) or 0
+    if pdf_text_len > 100 and len(full_t) < 20:
+        return True, "ocr_text_coverage_anomaly"
+
     return False, ""
 
 
@@ -281,7 +414,7 @@ def _run_scan_fallback(pdf_path, out_dir, pages_dir, res_by_page, page_profiles,
     """扫描页/失败页高 DPI 重跑 + 失败表区域裁剪重跑 + 视觉兜底(可选)。
 
     只处理"首跑质量不佳"的页，不重跑所有页（控制耗时与显存）。
-    重跑结果若更优则替换；否则保留首跑结果并记录 fallback_attempts。
+    重跑结果若综合质量评分更优则替换；否则保留首跑结果并记录 fallback_attempts 与 selection_basis。
     """
     prof_by_page = {p["page"]: p for p in page_profiles}
     raw_dir = os.path.join(pages_dir, "raw")
@@ -289,6 +422,11 @@ def _run_scan_fallback(pdf_path, out_dir, pages_dir, res_by_page, page_profiles,
     crop_dir = os.path.join(pages_dir, "table_crops")
     os.makedirs(hd_dir, exist_ok=True)
     os.makedirs(crop_dir, exist_ok=True)
+    try:
+        with open(os.path.join(hd_dir, "hd_manifest.json"), "w", encoding="utf-8") as f_hm:
+            json.dump({"dpi": fallback_dpi}, f_hm, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
     fallback_pages = []
     for pno, res in res_by_page.items():
@@ -305,29 +443,44 @@ def _run_scan_fallback(pdf_path, out_dir, pages_dir, res_by_page, page_profiles,
     for pno, reason in fallback_pages:
         hd_png = os.path.join(hd_dir, f"page_{pno:04d}.png")
         attempts = page_artifacts.get(pno, {}).get("fallback_attempts", [])
+        basis = ""
         try:
             pdf_render.render_page_hd(pdf_path, pno, hd_png, dpi=fallback_dpi)
             r2 = recog(hd_png, pno)
             r2.setdefault("page", pno)
-            # 比较：重跑后 blocks 数更多 → 更优
+
             old_n = len((res_by_page.get(pno) or {}).get("blocks", []))
             new_n = len(r2.get("blocks", []))
+            old_score = compute_page_quality_score(res_by_page.get(pno) or {})
+            new_score = compute_page_quality_score(r2)
             attempts.append(f"paddle_{fallback_dpi}dpi")
-            if new_n > old_n:
-                # 重跑更优 → 替换并刷新缓存
+
+            # 比较：CR-10 质量评分判定替代简单块数比较
+            if new_score > old_score + 1.0:
+                rel_hd = os.path.relpath(hd_png, out_dir).replace("\\", "/")
+                r2["source_image"] = rel_hd
+                r2["source_dpi"] = fallback_dpi
+                for b in r2.get("blocks", []):
+                    b["source_image"] = rel_hd
+                    b["source_dpi"] = fallback_dpi
                 res_by_page[pno] = r2
                 cache = os.path.join(pages_dir, f"page_{pno:04d}.json")
                 with open(cache, "w", encoding="utf-8") as f:
                     json.dump(r2, f, ensure_ascii=False, indent=2)
-                print(f"  [fallback] p{pno} 高DPI更优({old_n}->{new_n} blocks)，已替换", flush=True)
+                update_page_cache_status(pages_dir, pno, status="ok", extra={"fallback": "hd_rescan"})
+                basis = f"hd_better(score:{old_score:.1f}->{new_score:.1f}, blocks:{old_n}->{new_n})"
+                print(f"  [fallback] p{pno} 高DPI更优({basis})，已替换", flush=True)
             else:
-                print(f"  [fallback] p{pno} 高DPI未更优({old_n}->{new_n})，保留首跑", flush=True)
+                basis = f"hd_not_better(score:{old_score:.1f}>={new_score:.1f}, blocks:{old_n}->{new_n})"
+                print(f"  [fallback] p{pno} 高DPI未更优({basis})，保留首跑", flush=True)
         except Exception as e:
             attempts.append(f"hd_failed:{e}")
+            basis = f"hd_failed:{e}"
             print(f"  [fallback] p{pno} 高DPI重跑异常: {e}", file=sys.stderr)
         art = page_artifacts.setdefault(pno, {})
         art["fallback_attempts"] = attempts
         art["fallback_reason"] = reason
+        art["fallback_selection_basis"] = basis
 
 
 def preprocess_none(raw_png, clean_dir, ocr_input_dir, pno):
@@ -370,7 +523,7 @@ def _rel(base, path):
         return path
 
 
-def _make_paddle_recognizer():
+def _make_paddle_recognizer(formula_mode="off", formula_model_dir=None):
     """Paddle 引擎（HTTP 常驻优先，否则本进程加载）。返回 recog(png_path, page_no) -> dict。"""
     from skills.parse_standard import paddle_engine
     eng = paddle_engine.make_engine()
@@ -379,8 +532,13 @@ def _make_paddle_recognizer():
     else:
         print("[engine] PP-StructureV3 on GPU loaded", flush=True)
 
+    formula_recog = None
+    if formula_mode in ("auto", "required"):
+        from skills.parse_standard.formula_recognition import get_formula_recognizer
+        formula_recog = get_formula_recognizer(mode=formula_mode, model_dir=formula_model_dir)
+
     def recog(png_path, page_no):
-        return paddle_engine.parse_page(eng, png_path, page_no)
+        return paddle_engine.parse_page(eng, png_path, page_no, formula_recognizer=formula_recog)
     recog.engine = eng
     return recog
 
@@ -426,13 +584,26 @@ def main():
                     help="对失败表格区域启用视觉模型兜底（默认关闭；无API Key时降级为人工复核）")
     ap.add_argument("--no-adaptive-dpi", action="store_true",
                     help="关闭巨型扫描页自适应降 DPI（默认开启；也可用 OCR_ADAPTIVE_DPI=0）")
+    ap.add_argument("--formula-mode", choices=["off", "auto", "required"], default="off",
+                    help="公式识别模式：off=关闭 / auto=自动(有模型则启用) / required=必需启用")
+    ap.add_argument("--formula-model-dir", default=None,
+                    help="PP-FormulaNet 离线模型路径")
+    ap.add_argument("--annotations", default=None,
+                    help="原稿人工确认标注路径 (annotations.v1.json)")
+    ap.add_argument("--require-verified", action="store_true",
+                    help="需要核验通过模式：若内容检查或标注核验未通过，返回退出码 2")
     args = ap.parse_args()
 
     if args.no_adaptive_dpi:
         os.environ["OCR_ADAPTIVE_DPI"] = "0"
 
-    doc_id = args.doc_id or os.path.splitext(os.path.basename(args.pdf))[0]
-    out_dir = args.out or os.path.join("output", doc_id)
+    from corelib.standard_naming import parse_standard_identity
+    from corelib.cache_manifest import compute_file_sha256
+
+    source_sha256 = compute_file_sha256(args.pdf) if (args.pdf and os.path.isfile(args.pdf)) else ""
+    ident = parse_standard_identity(args.pdf if not args.doc_id else args.doc_id)
+    doc_id = args.doc_id or ident.std_id
+    out_dir = args.out or os.path.join("output", ident.folder_name)
     os.makedirs(out_dir, exist_ok=True)
 
     page_results, page_profiles, page_artifacts = parse_pages(
@@ -446,7 +617,9 @@ def main():
         enable_preface_recover=not args.no_preface_recover,
         preface_dpi=args.preface_dpi,
         enable_cover_date_recover=not args.no_cover_date_recover,
-        cover_date_dpi=args.cover_date_dpi)
+        cover_date_dpi=args.cover_date_dpi,
+        formula_mode=args.formula_mode,
+        formula_model_dir=args.formula_model_dir)
 
     # 水印/页眉页脚 标注（多页聚合检测，page_only 单页时跳过）
     # 策略：打标签不删除，原文保留，避免误伤封面/引用等关键信息
@@ -468,8 +641,43 @@ def main():
     data = assemble(page_results, args.pdf, out_dir,
                     page_profiles=page_profiles, page_artifacts=page_artifacts,
                     default_dpi=args.dpi, fallback_dpi=args.fallback_dpi, engine=args.engine,
-                    enable_vision_fallback=args.vision_fallback, vision_model=args.model)
+                    enable_vision_fallback=args.vision_fallback, vision_model=args.model,
+                    source_sha256=source_sha256)
     data["doc_id"] = doc_id
+
+    # 8) 转换质量汇总与核验审计 (方案阶段 5)
+    annotations_data = None
+    if args.annotations and os.path.isfile(args.annotations):
+        try:
+            with open(args.annotations, "r", encoding="utf-8") as af:
+                annotations_data = json.load(af)
+        except Exception as e:
+            print(f"[warn] 读取 annotations 失败: {e}", file=sys.stderr)
+    else:
+        root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        cand_anno = os.path.join(root_dir, ".archive", "ocr_acceptance", doc_id, "annotations.v1.json")
+        if os.path.isfile(cand_anno):
+            try:
+                with open(cand_anno, "r", encoding="utf-8") as af:
+                    annotations_data = json.load(af)
+            except Exception:
+                pass
+
+    from corelib.conversion_quality import compute_conversion_quality, save_conversion_quality_report
+    exec_meta = {
+        "engine": args.engine,
+        "formula_mode": args.formula_mode,
+        "formula_model_dir": args.formula_model_dir or "",
+        "dpi": args.dpi,
+    }
+    quality_report = compute_conversion_quality(
+        data,
+        annotations=annotations_data,
+        out_dir=out_dir,
+        execution_meta=exec_meta,
+    )
+    save_conversion_quality_report(quality_report, out_dir)
+    data["quality_report"] = quality_report
 
     # D1 回归网：写盘前用 IntermediateDocument 校验输出结构（13 key 无丢无改）。
     # 校验失败立即报错，防止 assemble 拆分/演进时手滑改了 dict 结构而静默写盘。
@@ -479,6 +687,11 @@ def main():
     out_path = os.path.join(out_dir, "intermediate.json")
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+
+    # 若开启 --require-verified 且质量结论未通过，返回退出码 2
+    if args.require_verified and quality_report.get("summary", {}).get("overall_status") != "passed":
+        print(f"[fatal] --require-verified 启用，但质量结论为 {quality_report.get('summary', {}).get('overall_status')}", file=sys.stderr)
+        sys.exit(2)
 
     # 注：ocr_text.md 的导出已移至编排层（stage1_ocr.py），此处不再反向调用 export_text。
     # 这样保持 parse_skill 只产 intermediate.json，职责单一。

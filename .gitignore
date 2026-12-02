@@ -1,14 +1,72 @@
-.env
-.venv/
-output/
-logs/
-models/
-db/*.db
+# Python 运行与构建缓存
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
 *.egg-info/
+.venv/
+.env
+*.bak
+
+# 测试与代码质量工具缓存
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# 日志、进程锁与监控状态文件
+logs/
 *.log
+*.pid
+*.status
+
+# 离线模型与权重
+models/
+
+# 数据工作区、大批量流水线暂存与输出
+output/
+_batch_work/
+_batch_inputs/
+行标解析工作区/
+output_staging/
+scratch/
+backup/
+.archive/
+
+# 数据表格与审计清单资产
+台账与清单/
+*.xlsx
+*.xls
+*.csv
+
+# IDE 与本地环境配置
+.vscode/
+.cursorrules
+.ignore
+.gemini/
+.ai-memory/
+
+# 根目录兼容软链接别名与本地启动脚本
+企业标准多模态体检系统
+/start_ocr_*.sh
+/stop_ocr_*.sh
+node_modules/
+dist/
+build/
 .DS_Store
+待补充源文件_源PDF_改
+result
+output
+files
+
+
+# 外部国标/行标业务文档与契约 (非体检系统代码)
+contexts/
+AGENTS.md
+/monitor_gpu_oom.sh
+/remount_tra_bk.sh
+pyrightconfig.json
+
+# 历史归档脚本目录
+scripts_archive/
+scripts/archive_one_off_tools/
+
+# 活动代码按文件实际用途纳管，不再按脚本名前缀批量忽略。

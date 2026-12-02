@@ -209,6 +209,26 @@ def render_pdf_to_versions(pdf_path: str, out_dir: str, dpi: int = 180,
 
     raw_dir = os.path.join(out_dir, "pages", "raw")
     os.makedirs(raw_dir, exist_ok=True)
+    raw_manifest_path = os.path.join(raw_dir, "raw_manifest.json")
+
+    from corelib.cache_manifest import compute_file_sha256
+    source_sha256 = compute_file_sha256(pdf_path)
+    inset_enabled = (os.environ.get("OCR_INSET_CROP") or "1").strip().lower() not in {"0", "false", "no", "off"}
+
+    manifest_match = False
+    if os.path.exists(raw_manifest_path):
+        try:
+            import json
+            with open(raw_manifest_path, "r", encoding="utf-8") as f_rm:
+                rm_data = json.load(f_rm)
+            if (
+                rm_data.get("source_sha256") == source_sha256
+                and rm_data.get("dpi") == dpi
+                and rm_data.get("ocr_inset_crop") == inset_enabled
+            ):
+                manifest_match = True
+        except Exception:
+            manifest_match = False
 
     doc = fitz.open(pdf_path)
     n = len(doc)
@@ -231,13 +251,27 @@ def render_pdf_to_versions(pdf_path: str, out_dir: str, dpi: int = 180,
             except Exception:
                 clip = None
                 use_dpi = dpi
-        pix = _pixmap_for_page(page, use_dpi, clip=clip)
         fname = f"page_{pno+1:04d}.png"
         fpath = os.path.join(raw_dir, fname)
-        pix.save(fpath)
+        if not manifest_match or not os.path.exists(fpath) or os.path.getsize(fpath) == 0:
+            pix = _pixmap_for_page(page, use_dpi, clip=clip)
+            pix.save(fpath)
         results.append((pno + 1, fpath))
         page_profiles.append(profile)
     doc.close()
+
+    try:
+        import json
+        with open(raw_manifest_path, "w", encoding="utf-8") as f_rm:
+            json.dump({
+                "source_sha256": source_sha256,
+                "dpi": dpi,
+                "pages": len(results),
+                "ocr_inset_crop": inset_enabled,
+            }, f_rm, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
     if inset_n:
         print(
             f"[pdf_render] 缩心扫描裁切：{inset_n}/{len(results)} 页按内容框放大渲染",

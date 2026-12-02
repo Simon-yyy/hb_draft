@@ -21,167 +21,50 @@ import os
 import sys
 
 
-def export(intermediate_path, out_path=None, *, name="ocr_text.md"):
-    """导出整篇 OCR 还原文本为 md。
-    name: 输出文件名（默认 ocr_text.md）。"""
-    data = json.load(open(intermediate_path, encoding="utf-8"))
+def export(intermediate_path, out_path=None, *, name="ocr_text.md", export_tables: bool = True, strict: bool = False):
+    """导出整篇 OCR 还原文本为高规格排版 md，并同步生成第 7 个核心交付物 tables.md。
+    name: 输出文件名（默认 ocr_text.md）。
+    export_tables: 是否同步导出独立表格清单（默认 True，写入 tables.md）。
+    strict: 严格模式，排版失败时直接抛出异常，拒绝退化为简化文本。"""
+    with open(intermediate_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
     out_dir = os.path.dirname(intermediate_path)
-    from skills.parse_standard.cover_meta import enrich_intermediate_cover
-    data = enrich_intermediate_cover(data, out_dir, persist=True)
-    doc_id = data.get("doc_id", "")
+    try:
+        from skills.parse_standard.cover_meta import enrich_intermediate_cover
+        data = enrich_intermediate_cover(data, out_dir, persist=True)
+    except Exception:
+        pass
+
     out_path = out_path or os.path.join(out_dir, name)
 
-    lines = []
-    # 标题与封面元信息
-    meta = data.get("meta", {})
-    sn = meta.get("standard_number", "") or doc_id
-    title = meta.get("title", "") or doc_id
-    lines.append(f"# {sn}")
-    if meta.get("title"):
-        lines.append(f"**{meta['title']}**")
-    meta_bits = []
-    if meta.get("ics"): meta_bits.append(meta["ics"])
-    if meta.get("ccs"): meta_bits.append(f"CCS {meta['ccs']}" if not str(meta["ccs"]).startswith("CCS") else meta["ccs"])
-    if meta.get("issuing_org"): meta_bits.append(f"发布：{meta['issuing_org']}")
-    if meta.get("publish_date"): meta_bits.append(f"发布日期：{meta['publish_date']}")
-    if meta.get("implement_date"): meta_bits.append(f"实施日期：{meta['implement_date']}")
-    if meta_bits:
-        lines.append("　".join(meta_bits))
-    lines.append(f"> 来源：{os.path.basename(data.get('source_file',''))} ｜ 页数：{data.get('page_count','')} ｜ 解析：{data.get('parsed_at','')}")
-    lines.append("")
+    # 优先导入顶层或同级高级排版格式化工具（统一有包名导入）
+    try:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        try:
+            from scripts.format_standard_md import format_standard_to_pretty_md, format_tables_to_pretty_md
+        except ImportError:
+            from format_standard_md import format_standard_to_pretty_md, format_tables_to_pretty_md
 
-    # 封面正文（若章节树中已有「封面」节，正文区会再输出一次；此处给顶部摘要）
-    cover_secs = [s for s in data.get("sections", []) if s.get("id") == "cover" or s.get("title") == "封面"]
-    if cover_secs and cover_secs[0].get("text", "").strip():
-        from skills.parse_standard.cover_meta import dedupe_cover_lines
-        cover_txt = "\n".join(dedupe_cover_lines(cover_secs[0]["text"].splitlines()))
-        cover_secs[0]["text"] = cover_txt
-        lines.append("## 封面")
-        lines.append("")
-        lines.append(cover_txt)
-        lines.append("")
-        lines.append("---")
-        lines.append("")
-
-    # 收集水印标记文本，用于正文中标注
-    wm_texts = set()
-    def collect_wm(ns):
-        for n in ns:
-            if n.get("is_watermark"):
-                wm_texts.add(n.get("title", ""))
-            collect_wm(n.get("children", []))
-    collect_wm(data.get("sections", []))
-
-    # 水印标注说明
-    wm_path = os.path.join(os.path.dirname(intermediate_path), "watermarks.json")
-    has_wm = os.path.exists(wm_path)
-
-    # 正文：章节树
-    lines.append("---")
-    lines.append("")
-    lines.append("## 正文")
-    lines.append("")
-
-    def emit_sections(nodes, depth=0):
-        for n in nodes:
-            if n.get("id") == "cover" or n.get("title") == "封面":
-                continue
-            num = n.get("number", "")
-            ttl = n.get("title", "")
-            is_wm = n.get("is_watermark", False)
-            wm_tag = "  `[水印嫌疑·{0}]`".format(n.get("watermark_reason", "")) if is_wm else ""
-            # 标题层级：一级章用 ##，二级 ###，依此类推（限制最深到 ######）
-            level = min(2 + n.get("level", 1) - 1, 6)
-            prefix = f"{num} " if num else ""
-            lines.append(f"{'#' * level} {prefix}{ttl}{wm_tag}")
-            lines.append("")
-            text = n.get("text", "").strip()
-            if text:
-                lines.append(text)
-                lines.append("")
-            trunc = n.get("title_may_be_truncated")
-            if trunc:
-                lines.append("> ⚠️ 此标题可能被截断，请对照原文核对完整标题。")
-                lines.append("")
-            emit_sections(n.get("children", []), depth + 1)
-
-    emit_sections(data.get("sections", []))
-
-    # 表格（集中列出，便于查看）
-    tables = data.get("tables", [])
-    if tables:
-        lines.append("---")
-        lines.append("")
-        lines.append("## 表格")
-        lines.append("")
-        for t in tables:
-            ttl = t.get("title", "") or f"（无表题，p{t.get('page','')}）"
-            lines.append(f"### {ttl}")
-            lines.append("")
-            header = t.get("header", [])
-            rows = t.get("rows", [])
-            if header and rows:
-                lines.append("| " + " | ".join(_cell(c) for c in header) + " |")
-                lines.append("|" + "|".join(["---"] * len(header)) + "|")
-                for r in rows:
-                    # 补齐列数
-                    r2 = list(r) + [""] * (len(header) - len(r))
-                    lines.append("| " + " | ".join(_cell(c) for c in r2[:len(header)]) + " |")
-            else:
-                lines.append("（空表）")
-            lines.append("")
-
-    # 图清单
-    figures = data.get("figures", [])
-    if figures:
-        lines.append("---")
-        lines.append("")
-        lines.append("## 图清单")
-        lines.append("")
-        for f in figures:
-            ttl = f.get("title", "") or "（无图题）"
-            lines.append(f"- {ttl} （p{f.get('page','')}）")
-        lines.append("")
-
-    # 规范性引用文件
-    refs = data.get("references", {}).get("list", [])
-    if refs:
-        lines.append("---")
-        lines.append("")
-        lines.append("## 规范性引用文件")
-        lines.append("")
-        for r in refs:
-            lines.append(f"- {r.get('number','')} {r.get('title','')}")
-        lines.append("")
-
-    # 水印标注汇总
-    if has_wm:
-        lines.append("---")
-        lines.append("")
-        lines.append("## 水印 / 页眉页脚标注")
-        lines.append("")
-        lines.append("> 以下为跨页重复检测到的水印/页眉页脚，原文已保留，此处集中列出供核对。")
-        lines.append("")
-        sigs = json.load(open(wm_path, encoding="utf-8"))
-        for s in sigs:
-            tilt = f"，倾斜{s.get('angle',0)}°" if abs(s.get("angle", 0)) > 5 else ""
-            lines.append(f"- `{s.get('text','')}` （{s.get('freq','')}页，y≈{s.get('approx_cy','')}{tilt}）")
-        lines.append("")
-
-    # 纯文本全文（兜底，便于检索/复制）
-    full = data.get("full_text", "").strip()
-    if full:
-        lines.append("---")
-        lines.append("")
-        lines.append("## 全文（纯文本）")
-        lines.append("")
-        lines.append("```")
-        lines.append(full)
-        lines.append("```")
-        lines.append("")
+        pretty_md = format_standard_to_pretty_md(data, doc_dir=out_dir)
+        if export_tables:
+            tables_md = format_tables_to_pretty_md(data)
+            tables_path = os.path.join(out_dir, "tables.md")
+            with open(tables_path, "w", encoding="utf-8") as ft:
+                ft.write(tables_md)
+    except Exception as e:
+        if strict:
+            raise RuntimeError(f"export_text failed in strict mode: {e}") from e
+        meta_sn = (data.get('meta') or {}).get('standard_number', '') if isinstance(data.get('meta'), dict) else ''
+        full_text = data.get('full_text') or ''
+        if not full_text:
+            raise RuntimeError(f"export_text failed: no full_text for fallback in {intermediate_path}") from e
+        # 降级：仅在非 strict 且有全文时临时回退
+        pretty_md = f"# {meta_sn}\n\n{full_text}"
 
     with open(out_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+        f.write(pretty_md)
     return out_path
 
 

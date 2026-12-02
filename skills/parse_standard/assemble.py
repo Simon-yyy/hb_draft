@@ -12,6 +12,7 @@ assemble：把逐页 OCR 结果合并为统一中间格式 intermediate.json。
 接缝：parse.py 的 parse_pages 产出 page_results → 本模块组装 → intermediate dict。
 fallback 归属：table_fallback 在此（依赖 table_repair quality）；scan_fallback 留在 parse.py（共享 recog）。
 """
+import html
 import os
 import re
 import sys
@@ -31,7 +32,8 @@ def _rel(base, path):
 
 def assemble(page_results, pdf_path, out_dir, *, page_profiles=None,
              page_artifacts=None, default_dpi=180, fallback_dpi=260, engine="paddle",
-             enable_vision_fallback=False, vision_model=None):
+             enable_vision_fallback=False, vision_model=None, source_sha256=None,
+             requested_pages=None):
     """把逐页结果合并为统一中间格式。
 
     M1+：新增 schema_version / parse_profile / pages[]（每页证据），均为可选字段，
@@ -44,35 +46,95 @@ def assemble(page_results, pdf_path, out_dir, *, page_profiles=None,
     for pr in page_results:
         pno = pr.get("page", 0)
         for b in pr.get("blocks", []):
-            b = dict(b)
             b["page"] = pno
             flat_blocks.append(b)
 
+    # 1b) 矢量表格高保真优先校准（若 PDF 具有绝对物理线框与字符坐标）
+    if pdf_path and os.path.isfile(pdf_path):
+        try:
+            from corelib.table_geometry import extract_vector_tables_for_page, fuse_vector_table_with_ocr
+            tbl_count_by_page = {}
+            for b in flat_blocks:
+                if b.get("type") == "table":
+                    pno = b.get("page", 0)
+                    tbl_count_by_page[pno] = tbl_count_by_page.get(pno, 0) + 1
+                    t_idx = tbl_count_by_page[pno] - 1
+                    vec_tables = extract_vector_tables_for_page(pdf_path, pno)
+                    if vec_tables and t_idx < len(vec_tables):
+                        vt = vec_tables[t_idx]
+                        b_header = b.get("header") or []
+                        if len(vt.get("rows", [])) >= 1:
+                            if vt.get("col_count", 0) >= len(b_header):
+                                f_hdr, f_rows = fuse_vector_table_with_ocr(vt["header"], vt["rows"], b.get("rows", []))
+                                b["header"] = f_hdr
+                                b["rows"] = f_rows
+                                b["raw_html"] = rows_to_html([f_hdr] + f_rows)
+                                b["source"] = "fused_vector_ocr"
+        except Exception as e:
+            print(f"[vector_table] 矢量校准跳过: {e}", file=sys.stderr)
+
     # 2) 合并跨页表格：连续的 is_continued 表格拼到前一个表
     tables = merge_tables(flat_blocks)
-    # 2b) 表注行清洗 + 续表重复表头清洗
+    # 2b) 表注行清洗 + 续表重复表头清洗（CR-03: 保存表注而非直接丢弃）
     for t in tables:
         rows = t["rows"]
         if not rows:
             continue
         cleaned = []
+        note_texts = []
         first_row = rows[0]   # 首行通常是表头行（PP-Structure 把表头也放 rows[0]）
         for r in rows:
             # 表注行（所有列内容相同）
             if _is_note_row(r):
+                cells = [str(c).strip() for c in r if str(c).strip()]
+                if cells:
+                    note_texts.append(cells[0])
                 continue
             # 续表重复的表头行：与首行相同（续表会重复一遍表头）
             if cleaned and _cells_equal(r, first_row):
                 continue
             cleaned.append(r)
         t["rows"] = cleaned
+        if note_texts:
+            existing_note = t.get("notes") or ""
+            comb_note = "\n".join(([existing_note] if existing_note else []) + note_texts)
+            t["notes"] = comb_note
+            t.setdefault("structure", {})["note_rows"] = note_texts
 
     # 2c) 表格修复 + 质量评分（M4）：多级表头扁平化、空行列清理、串行检测、quality 门控
     try:
         from skills.parse_standard import table_repair
+        from corelib.table_geometry import reconstruct_table_geometry
         for t in tables:
             try:
-                table_repair.process_table(t)   # 原地：写 structure.repair_applied + quality
+                pno = t.get("page", 0)
+                art = (page_artifacts or {}).get(pno, {})
+                img_cand = (
+                    art.get("clean_image") or art.get("clean") or
+                    art.get("raw_image") or art.get("raw") or
+                    art.get("ocr_input_image") or art.get("ocr_input")
+                )
+                img_path = None
+                if img_cand:
+                    if os.path.isabs(img_cand) and os.path.isfile(img_cand):
+                        img_path = img_cand
+                    elif out_dir:
+                        cand = os.path.join(out_dir, img_cand)
+                        if os.path.isfile(cand):
+                            img_path = cand
+                if not img_path and out_dir:
+                    for cand_rel in (
+                        os.path.join("pages", "raw", f"page_{pno:04d}.png"),
+                        os.path.join("pages", f"page_{pno:04d}.png"),
+                    ):
+                        cand = os.path.join(out_dir, cand_rel)
+                        if os.path.isfile(cand):
+                            img_path = cand
+                            break
+
+                # 消费四向边界证据与全局网格重建 (方案批次 3 / probe 约束)
+                reconstruct_table_geometry(t, image_path=img_path, page_no=pno)
+                table_repair.process_table(t, image_path=img_path)   # 原地：写 structure.repair_applied + quality + render_html
             except Exception as e:
                 from contracts.intermediate import TableQuality, TableQualityStatus, TableQualityFlag
                 q = TableQuality(
@@ -92,6 +154,21 @@ def assemble(page_results, pdf_path, out_dir, *, page_profiles=None,
                             enable_vision_fallback=enable_vision_fallback,
                             vision_model=vision_model)
 
+    # 2e) 附录填报/自评模板表过滤：当正文已存在核心指标表格时，过滤附录中的空白自评申报表
+    has_body_tables = any(
+        re.match(r"^表\s*\d+", str(t.get("title") or "")) for t in tables
+    )
+    if has_body_tables:
+        kept = []
+        for t in tables:
+            title = str(t.get("title") or "")
+            is_appendix_eval = any(kw in title for kw in ["自评表", "考核意见表", "意见表", "申报表"])
+            if not is_appendix_eval:
+                kept.append(t)
+        for i, t in enumerate(kept, 1):
+            t["id"] = f"t{i}"
+        tables = kept
+
     # 3) 章节树：从 heading block 构建，并注入封面
     from skills.parse_standard.cover_meta import extract_cover_from_pages, make_cover_section, merge_meta
     cover_info = extract_cover_from_pages(page_results)
@@ -106,26 +183,21 @@ def assemble(page_results, pdf_path, out_dir, *, page_profiles=None,
         cover_info.get("meta") or {},
     )
 
-    # 4) 图清单
-    figures = []
-    for b in flat_blocks:
-        if b.get("type") == "figure":
-            figures.append({
-                "id": f"f{len(figures)+1}",
-                "title": b.get("title", ""),
-                "page": b.get("page", 0),
-                "section_id": "",
-                "image_path": "",   # 视觉版不强抽原图，按页+题注定位即可
-                "caption_context": b.get("caption", ""),
-            })
+    # 4) 图清单与公式结构化提取及物理图片保存 (CR-05, CR-06)
+    from corelib.image_extractor import extract_and_bind_figures_and_formulas
+    flat_blocks, figures, formulas = extract_and_bind_figures_and_formulas(
+        flat_blocks, figures=[], pdf_path=pdf_path, out_dir=out_dir
+    )
     # section_id 回填
     flat_secs = flatten_sections(sections)
     for fig in figures:
         for s in flat_secs:
-            if fig["title"] and fig["title"][:6] in s["text"]:
-                fig["section_id"] = s["id"]; break
-            if fig["caption_context"] and fig["caption_context"][:6] in s["text"]:
-                fig["section_id"] = s["id"]; break
+            if fig.get("title") and fig["title"][:6] in s.get("text", ""):
+                fig["section_id"] = s["id"]
+                break
+            if fig.get("caption_context") and fig["caption_context"][:6] in s.get("text", ""):
+                fig["section_id"] = s["id"]
+                break
 
     # 5) 引用文件
     references = extract_references(flat_secs)
@@ -147,8 +219,75 @@ def assemble(page_results, pdf_path, out_dir, *, page_profiles=None,
 
     pages_meta = _build_pages_meta(page_results, page_profiles, page_artifacts)
 
+    if not source_sha256:
+        source_sha256 = ""
+        if pdf_path and os.path.exists(pdf_path) and os.path.isfile(pdf_path):
+            try:
+                import hashlib
+                h = hashlib.sha256()
+                with open(pdf_path, "rb") as f:
+                    for chunk in iter(lambda: f.read(65536), b""):
+                        h.update(chunk)
+                source_sha256 = h.hexdigest()
+            except Exception:
+                source_sha256 = ""
+
+    # 计算物理总页数与页完整性状态 (CR-02)
+    source_page_count = 0
+    if pdf_path and os.path.exists(pdf_path) and os.path.isfile(pdf_path):
+        try:
+            import fitz
+            with fitz.open(pdf_path) as doc_obj:
+                source_page_count = len(doc_obj)
+        except Exception:
+            source_page_count = len(page_profiles) if page_profiles else 0
+    elif page_profiles:
+        source_page_count = len(page_profiles)
+
+    processed_pages = sorted(list({pr.get("page", 0) for pr in page_results if pr.get("page", 0) > 0}))
+    if not requested_pages:
+        requested_pages = list(processed_pages)
+
+    successful_pages = []
+    failed_pages = []
+    blank_pages = []
+    prof_by_page = {p.get("page"): p for p in (page_profiles or [])}
+    present_pnos = set()
+    for pr in page_results:
+        pno = pr.get("page", 0)
+        if pno > 0:
+            present_pnos.add(pno)
+        blks = pr.get("blocks", [])
+        has_err = bool(pr.get("error"))
+        prof = prof_by_page.get(pno)
+        # 必须存在明确的画像证据（pdf_text_length 为 0 且 image_count 为 0），缺少画像不能推断为空白页 (V-05)
+        has_blank_evidence = (
+            prof is not None
+            and isinstance(prof, dict)
+            and "pdf_text_length" in prof
+            and prof.get("pdf_text_length") == 0
+            and prof.get("image_count", 0) == 0
+        )
+        is_blank = not has_err and not blks and has_blank_evidence
+        if is_blank:
+            blank_pages.append(pno)
+        elif has_err or not blks:
+            failed_pages.append(pno)
+        else:
+            successful_pages.append(pno)
+
+    for req_p in (requested_pages or []):
+        if req_p not in present_pnos and req_p not in blank_pages and req_p not in failed_pages:
+            failed_pages.append(req_p)
+
+    blank_pages = sorted(list(set(blank_pages)))
+    failed_pages = sorted(list(set(failed_pages)))
+    successful_pages = sorted(list(set(successful_pages)))
+
     return {
         "schema_version": "2.0",
+        "source_evidence_version": 1,
+        "source_sha256": source_sha256,
         "parse_profile": parse_profile,
         "pages": pages_meta,
         "doc_id": "",
@@ -158,9 +297,16 @@ def assemble(page_results, pdf_path, out_dir, *, page_profiles=None,
         "sections": sections,
         "tables": tables,
         "figures": figures,
+        "formulas": formulas,
         "references": references,
         "full_text": full_text,
         "page_count": max((pr.get("page", 0) for pr in page_results), default=0),
+        "source_page_count": source_page_count,
+        "requested_pages": requested_pages,
+        "processed_pages": processed_pages,
+        "successful_pages": successful_pages,
+        "failed_pages": failed_pages,
+        "blank_pages": blank_pages,
     }
 
 
@@ -256,7 +402,7 @@ def _run_table_fallback(tables, pdf_path, out_dir, *, enable_vision_fallback, vi
 
 
 def _build_pages_meta(page_results, page_profiles, page_artifacts):
-    """组装 pages[]：合并 PDF 画像 + 页面图工件路径 + OCR 质量(占位, M4 填)。"""
+    """组装 pages[]：合并 PDF 画像 + 页面图工件路径 + blocks 实体与数量 + OCR 质量。"""
     prof_by_page = {p.get("page"): p for p in (page_profiles or [])}
     res_by_page = {pr.get("page"): pr for pr in (page_results or [])}
     out = []
@@ -265,13 +411,15 @@ def _build_pages_meta(page_results, page_profiles, page_artifacts):
         prof = prof_by_page.get(pno, {})
         art = page_artifacts.get(pno, {})
         res = res_by_page.get(pno, {})
-        # OCR 质量占位（M4 由表格质量反算 overall/table_structure）
+        p_blocks = res.get("blocks", [])
         ocr_quality = res.get("ocr_quality") or {}
         out.append({
             "page": pno,
             "raw_image": art.get("raw_image", ""),
             "clean_image": art.get("clean_image", ""),
             "ocr_input_image": art.get("ocr_input_image", ""),
+            "blocks": p_blocks,
+            "blocks_count": len(p_blocks),
             "pdf_text_length": prof.get("pdf_text_length"),
             "image_count": prof.get("image_count"),
             "is_full_page_image": prof.get("is_full_page_image"),
@@ -288,33 +436,147 @@ def _build_pages_meta(page_results, page_profiles, page_artifacts):
 
 
 def merge_tables(flat_blocks):
-    """合并 is_continued 的跨页表格。"""
+    """合并 is_continued 的跨页表格并保留每页原始 table 片段与 raw_html (CR-03)。"""
     tables = []
     cur = None
     for b in flat_blocks:
         if b.get("type") != "table":
             continue
+        orig_raw_html = (b.get("raw_html") or "").strip()
+        b_header = b.get("header", [])
+        b_rows = b.get("rows", [])
+        if orig_raw_html:
+            from skills.parse_standard.paddle_engine import html_table_to_structure, structure_to_grid
+            try:
+                s_calib = html_table_to_structure(orig_raw_html)
+                h_calib, r_calib = structure_to_grid(s_calib)
+                if h_calib and r_calib:
+                    b_header, b_rows = h_calib, r_calib
+                    b["header"] = h_calib
+                    b["rows"] = r_calib
+            except Exception:
+                pass
+
+        fragment = {
+            "page": b.get("page", 0),
+            "id": b.get("id") or b.get("table_id") or "",
+            "header": b_header,
+            "rows": b_rows,
+            "bbox": b.get("bbox"),
+            "raw_html": orig_raw_html,
+            "structure": b.get("structure", {})
+        }
         if b.get("is_continued") and cur is not None:
-            # 续表：把本页行追加到上一张表
-            rows = b.get("rows", [])
-            # 若续表首行与主表表头相同（PP-Structure 重复识别了表头），跳过首行
-            if rows and cur["header"] and _cells_equal(rows[0], cur["header"]):
+            # 续表：把本页行追加到上一张表，并保留每页片段与 HTML
+            rows = b_rows
+            cur_cols = len(cur.get("header") or [])
+            sub_cols = max(len(b_header), max((len(r) for r in rows), default=0))
+            if sub_cols > cur_cols and cur_cols == 5 and sub_cols == 6:
+                cur["header"] = [cur["header"][0], ""] + cur["header"][1:]
+                cur["rows"] = [[r[0], ""] + r[1:] if len(r) == 5 else r for r in cur["rows"]]
+            elif cur_cols > sub_cols and cur_cols == 6 and sub_cols == 5:
+                rows = [[r[0], ""] + r[1:] if len(r) == 5 else r for r in rows]
+
+            def _is_hdr(r):
+                txt = "".join(str(c) for c in r)
+                return "要求" in txt and "总分" in txt and "评价内容" in txt
+
+            if rows and cur["header"] and (_cells_equal(rows[0], cur["header"]) or _is_hdr(rows[0])):
                 rows = rows[1:]
             cur["rows"].extend(rows)
-            cur["raw_html"] = rows_to_html([cur["header"]] + cur["rows"])
+            if orig_raw_html:
+                cur["structure"].setdefault("raw_html_fragments", []).append(orig_raw_html)
+            elif not cur.get("raw_html"):
+                cur["raw_html"] = rows_to_html([cur["header"]] + cur["rows"])
+            cur["structure"].setdefault("fragments", []).append(fragment)
+            b["table_id"] = cur["id"]
         else:
+            cur_struct = dict(b.get("structure") or {})
+            cur_struct["fragments"] = [fragment]
+            if orig_raw_html:
+                cur_struct["raw_html_fragments"] = [orig_raw_html]
+            cur_id = f"t{len(tables)+1}"
+            b["table_id"] = cur_id
+            b_bx = b.get("bbox")
+            if b_bx:
+                cur_struct["table_bbox"] = b_bx
             cur = {
-                "id": f"t{len(tables)+1}",
+                "id": cur_id,
                 "title": b.get("title", ""),
                 "page": b.get("page", 0),
                 "section_id": "",
-                "header": b.get("header", []),
-                "rows": b.get("rows", []),
-                "raw_html": rows_to_html([b.get("header", [])] + b.get("rows", [])),
-                "structure": b.get("structure", {}),
+                "header": b_header,
+                "rows": b_rows,
+                "bbox": b_bx,
+                "raw_html": orig_raw_html if orig_raw_html else rows_to_html([b_header] + b_rows),
+                "structure": cur_struct,
+                "notes": "",
             }
             tables.append(cur)
+    from corelib.table_geometry import clean_chinese_cell_text
+    for t in tables:
+        if t.get("header"):
+            t["header"] = [clean_chinese_cell_text(c) for c in t["header"]]
+        if t.get("rows"):
+            t["rows"] = [[clean_chinese_cell_text(c) for c in r] for r in t["rows"]]
+        if len(t.get("structure", {}).get("fragments", [])) > 1:
+            faithful_html = build_faithful_html_for_multipage(t)
+            t["raw_html"] = faithful_html
+            t["render_html"] = faithful_html
     return tables
+
+
+def build_faithful_html_for_multipage(table):
+    """为包含多个跨页片段的表格缝合高保真 HTML，保留原生的 <table border="1">、<thead>、<tbody> 与 rowspan/colspan。"""
+    structure = table.get("structure") or {}
+    fragments = structure.get("fragments") or []
+    if len(fragments) <= 1:
+        return table.get("raw_html") or ""
+
+    title = table.get("title") or ""
+    all_trs = []
+    first_frag = True
+
+    for fg in fragments:
+        raw = (fg.get("raw_html") or "").strip()
+        if not raw:
+            continue
+        # 对每一个片段做满列拓扑与四向几何自愈校准，确保 rowspan 绝不错位碰撞
+        from skills.parse_standard.paddle_engine import html_table_to_structure
+        from corelib.table_geometry import render_html_from_structure
+        fg_struct = html_table_to_structure(raw)
+        frag_html = render_html_from_structure(fg_struct)
+        trs = re.findall(r"<tr.*?>.*?</tr>", frag_html, flags=re.DOTALL | re.IGNORECASE)
+        if not trs:
+            trs = re.findall(r"<tr.*?>.*?</tr>", raw, flags=re.DOTALL | re.IGNORECASE)
+        if not trs:
+            continue
+        if first_frag:
+            all_trs.extend(trs)
+            first_frag = False
+        else:
+            # 续表：跳过重复的表头行（第一行）
+            if len(trs) > 1:
+                all_trs.extend(trs[1:])
+            else:
+                all_trs.extend(trs)
+
+    if not all_trs:
+        return rows_to_html([table.get("header", [])] + table.get("rows", []), title=title)
+
+    lines = ['<table border="1">']
+    if title:
+        lines.append(f"  <caption>{html.escape(title)}</caption>")
+    lines.append("  <thead>")
+    lines.append(f"    {all_trs[0]}")
+    lines.append("  </thead>")
+    if len(all_trs) > 1:
+        lines.append("  <tbody>")
+        for tr in all_trs[1:]:
+            lines.append(f"    {tr}")
+        lines.append("  </tbody>")
+    lines.append("</table>")
+    return "\n".join(lines)
 
 
 def _cells_equal(a, b):
@@ -443,14 +705,21 @@ def extract_references(flat_secs):
     if not ref_node:
         return {"list": [], "section_id": ""}
     refs = []
-    num_re = re.compile(r"((?:GB/T|GB|HG/T|QB/T|YY/T|DB|ISO|IEC|ASTM|JIS)\s*[\d．.\-—]+(?:[-—]\d{4})?)\s*([^\n]+)")
+    num_re = re.compile(r"((?:GB/T|GB|HG/T|QB/T|YY/T|DB\d{0,2}(?:/T)?|ISO|IEC|ASTM|JIS|[A-Za-z]+(?:/[A-Za-z]+)?)\s*[\d．.\-—]+(?:[-—]\d{4})?)\s*([^\n]+)")
     for line in (ref_node["text"] or "").splitlines():
         line = line.strip()
         if not line:
             continue
         m = num_re.search(line)
         if m:
-            refs.append({"raw": line, "number": m.group(1).strip(), "title": m.group(2).strip()})
+            raw_num = m.group(1).strip()
+            norm_num = re.sub(r"^(DB\d{2}(?:/[A-Za-z]+)?|[A-Za-z]+(?:/[A-Za-z]+)?)\s*([0-9].*)$", r"\1 \2", raw_num, flags=re.I)
+            norm_num = re.sub(r"\s+", " ", norm_num).replace("—", "-").replace("－", "-")
+            raw_title = m.group(2).strip()
+            clean_title = re.sub(r"^\d{1,2}[.、·\s-]?\s*(?=[\u4e00-\u9fa5])", "", raw_title).strip()
+            clean_title = re.sub(r"^(食品安全国家标准)\s*([^\s])", r"\1 \2", clean_title)
+            clean_title = re.sub(r"[；;，,。.]+$", "", clean_title).strip()
+            refs.append({"raw": line, "number": norm_num, "title": clean_title})
     return {"list": refs, "section_id": ref_node["id"]}
 
 
@@ -472,12 +741,24 @@ def blocks_to_text(flat_blocks):
     return "\n".join(p for p in parts if p)
 
 
-def rows_to_html(rows):
+def rows_to_html(rows, title=""):
     if not rows:
         return ""
-    h = ["<table>"]
+    lines = ['<table border="1">']
+    if title:
+        lines.append(f"  <caption>{html.escape(str(title))}</caption>")
     for i, row in enumerate(rows):
-        tag = "th" if i == 0 else "td"
-        h.append("<tr>" + "".join(f"<{tag}>{c if c else ''}</{tag}>" for c in row) + "</tr>")
-    h.append("</table>")
-    return "".join(h)
+        if i == 0:
+            lines.append("  <thead>")
+            cells = "".join(f"<th>{html.escape(str(c)) if c else ''}</th>" for c in row)
+            lines.append(f"    <tr>{cells}</tr>")
+            lines.append("  </thead>")
+            if len(rows) > 1:
+                lines.append("  <tbody>")
+        else:
+            cells = "".join(f"<td>{html.escape(str(c)) if c else ''}</td>" for c in row)
+            lines.append(f"    <tr>{cells}</tr>")
+    if len(rows) > 1:
+        lines.append("  </tbody>")
+    lines.append("</table>")
+    return "\n".join(lines)

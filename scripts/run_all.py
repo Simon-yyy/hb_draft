@@ -20,6 +20,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SKILLS = ROOT / "skills"
 
 # 继承 batch 下发的地址空间上限，防止 OCR 子进程把整机吃光
@@ -34,8 +36,11 @@ except Exception:
 
 def run(cmd):
     print(f"\n$ {' '.join(str(c) for c in cmd)}", flush=True)
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{ROOT}:{existing_pp}" if existing_pp else str(ROOT)
     r = subprocess.run([sys.executable] + [str(c) for c in cmd],
-                       cwd=str(ROOT), capture_output=False)
+                       cwd=str(ROOT), env=env, capture_output=False)
     return r.returncode
 
 
@@ -399,7 +404,16 @@ def build_parser():
                     help="第②段提取引擎：llm=大模型读md / regex=正则读json(默认)")
     ap.add_argument("--stage", choices=["1", "2", "all"], default="all",
                     help="运行阶段：1=OCR+审核① / 2=提取+审核② / all=两段串(默认)")
+    ap.add_argument("--task", choices=["all", "convert"], default="all",
+                    help="任务模式：convert=仅执行PDF转写 / all=转写+提取体检入库全流程(默认)")
     ap.add_argument("--no-audit", action="store_true", help="跳过两个审核Agent")
+    ap.add_argument("--strict-audit", action="store_true", help="严格审核模式：审核未通过直接失败中断")
+    ap.add_argument("--strict", action="store_true", help="严格保真模式：导出降级或排版失败时直接中断")
+    ap.add_argument("--formula-mode", choices=["off", "auto", "required"], default="auto",
+                    help="公式识别模式: off=关闭 / auto=自动(有模型则启用) / required=必须启用")
+    ap.add_argument("--formula-model-dir", default=None, help="公式识别模型本地权重目录")
+    ap.add_argument("--annotations", default=None, help="人工确认标注文件路径")
+    ap.add_argument("--require-verified", action="store_true", help="要求必须达到已核验(verified)状态，否则返回退出码 2")
     return ap
 
 
@@ -410,24 +424,47 @@ def _failure_return_code(result):
 def main(argv=None, *, run_command=run):
     args = build_parser().parse_args(argv)
 
-    # 双段双审模式（默认）
-    if args.stage in ("1", "all"):
+    if args.task == "convert" and args.stage == "2":
+        print("[error] 参数冲突：--task convert 为 PDF 转写模式，不能指定为仅执行指标提取的 --stage 2", file=sys.stderr)
+        return 2
+
+    should_run_stage1 = args.stage in ("1", "all")
+    should_run_stage2 = (args.stage in ("2", "all")) and (args.task != "convert")
+
+    from corelib.standard_naming import parse_standard_identity
+
+    # 解析文档身份与输出目录
+    ident_source = args.pdf if (args.pdf and not args.doc_id) else (args.doc_id or (args.pdf or ""))
+    ident = parse_standard_identity(ident_source)
+    doc_id = args.doc_id or ident.std_id
+    out_dir = args.out or os.path.join("output", ident.folder_name)
+
+    if should_run_stage1:
         if not args.pdf:
-            print("[error] stage1/all 需要 pdf 参数"); sys.exit(1)
+            print("[error] stage1/all 需要 pdf 参数", file=sys.stderr)
+            return 1
+        os.makedirs(out_dir, exist_ok=True)
         cmd = [str(ROOT / "scripts" / "stage1_ocr.py"), args.pdf,
-               "--doc-id", args.doc_id, "--out", args.out, "--engine", args.engine]
+               "--doc-id", doc_id, "--out", out_dir, "--engine", args.engine]
         if args.pages: cmd += ["--pages", args.pages]
         if args.no_audit: cmd += ["--no-audit"]
+        if getattr(args, "strict_audit", False): cmd += ["--strict-audit"]
+        if getattr(args, "strict", False): cmd += ["--strict"]
+        if getattr(args, "formula_mode", None): cmd += ["--formula-mode", args.formula_mode]
+        if getattr(args, "formula_model_dir", None): cmd += ["--formula-model-dir", args.formula_model_dir]
+        if getattr(args, "annotations", None): cmd += ["--annotations", args.annotations]
+        if getattr(args, "require_verified", False): cmd += ["--require-verified"]
         stage1_returncode = run_command(cmd)
         if stage1_returncode != 0:
             print("[error] stage1 failed; stage2 was not run")
             return _failure_return_code(stage1_returncode)
 
-    if args.stage in ("2", "all"):
-        # 推断 out_dir
-        doc_id = args.doc_id or (os.path.splitext(os.path.basename(args.pdf))[0] if args.pdf else "")
-        out_dir = args.out or os.path.join("output", doc_id)
+    if should_run_stage2:
+        if not os.path.exists(out_dir):
+            print(f"[error] stage2 输出目录不存在: {out_dir}", file=sys.stderr)
+            return 1
         cmd = [str(ROOT / "scripts" / "stage2_extract.py"), out_dir,
+               "--doc-id", doc_id,
                "--engine", args.extract_engine]
         if args.no_audit: cmd += ["--no-audit"]
         stage2_returncode = run_command(cmd)
@@ -435,11 +472,12 @@ def main(argv=None, *, run_command=run):
             print("[error] stage2 failed")
             return _failure_return_code(stage2_returncode)
 
-    if args.stage == "all":
+    if args.stage == "all" and args.task != "convert":
         print(f"\n========== 双段双审全流程完成 ==========")
-        doc_id = args.doc_id or os.path.splitext(os.path.basename(args.pdf))[0]
-        out_dir = args.out or os.path.join("output", doc_id)
         print(f"体检报告：{os.path.join(out_dir, '体检报告.md')}")
+    elif args.task == "convert" or args.stage == "1":
+        print(f"\n========== PDF 转写完成 ==========")
+        print(f"Markdown 结果：{os.path.join(out_dir, 'ocr_text.md')}")
     return 0
 
 

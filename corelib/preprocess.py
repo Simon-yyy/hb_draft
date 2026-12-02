@@ -300,6 +300,7 @@ def process_page(raw_png, clean_png, ocr_input_png):
     # 先抹粉底/黄章，再打分选策略，避免粉红转灰后被当成强水印而过度二值化
     wiped = suppress_color_watermarks(Image.open(raw_png).convert("RGB"))
     wiped_tmp = clean_png + ".wiped_tmp.png"
+    os.makedirs(os.path.dirname(os.path.abspath(wiped_tmp)), exist_ok=True)
     wiped.save(wiped_tmp)
     try:
         gray = _to_gray(wiped_tmp)

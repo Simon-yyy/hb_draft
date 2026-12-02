@@ -15,6 +15,7 @@ from contracts.intermediate import (
     TableQuality, TableQualityStatus, TableQualityFlag,
     TableStructure, TableFallback, StructureSource, RepairAction,
     Table, IntermediateDocument,
+    Formula, FormulaKind, FormulaRecognitionStatus, FormulaVerificationStatus,
 )
 
 _passed = 0
@@ -198,6 +199,70 @@ def test_doc_load_rejects_invalid_status():
     )
 
 
+# ---------- case 12：Formula 默认值与全量字段测试 ----------
+def test_formula_defaults_and_full():
+    f = Formula(id="f1", expression="w = m1 / m2", latex_raw=r"w = \frac{m_1}{m_2}")
+    assert_equal(f.kind, FormulaKind.DISPLAY, "test_formula.kind_default_display")
+    assert_equal(f.recognition_status, FormulaRecognitionStatus.NOT_RUN, "test_formula.recog_default_not_run")
+    assert_equal(f.verification_status, FormulaVerificationStatus.NOT_REVIEWED, "test_formula.verif_default_not_reviewed")
+    assert_equal(f.latex_raw, r"w = \frac{m_1}{m_2}", "test_formula.latex_raw")
+    assert_equal(f.variable_refs, [], "test_formula.variable_refs_default_empty")
+
+
+# ---------- case 13：Formula 非法枚举拒绝 ----------
+def test_formula_invalid_enum():
+    from pydantic import ValidationError
+    assert_raises(
+        lambda: Formula(recognition_status="invalid_status"),
+        "test_formula.reject_invalid_recog_status",
+        ValidationError,
+    )
+    assert_raises(
+        lambda: Formula(kind="unknown_kind"),
+        "test_formula.reject_invalid_kind",
+        ValidationError,
+    )
+
+
+# ---------- case 14：Formula 旧样本字典兼容 ----------
+def test_formula_old_sample_compatibility():
+    old_data = {
+        "id": "formula_p5_1",
+        "page": 5,
+        "bbox": [100.0, 200.0, 400.0, 250.0],
+        "text": "w1 = m1 * 100",
+        "expression": "w1 = m1 * 100",
+        "formula_num": "(A.1)",
+        "image_path": "images/formulas/formula_p5_1.png",
+        "status": "pending_review",
+    }
+    f = Formula.model_validate(old_data)
+    assert_equal(f.id, "formula_p5_1", "test_formula_old.id")
+    assert_equal(f.formula_num, "(A.1)", "test_formula_old.num")
+    assert_equal(f.recognition_status, FormulaRecognitionStatus.NOT_RUN, "test_formula_old.status_default")
+    assert_equal(f.latex_raw, None, "test_formula_old.latex_none")
+
+
+# ---------- case 15：IntermediateDocument 包含 formulas ----------
+def test_doc_with_formulas():
+    doc = IntermediateDocument.model_validate({
+        "doc_id": "test_doc",
+        "formulas": [
+            {
+                "id": "f_1",
+                "page": 1,
+                "expression": "E = mc^2",
+                "latex_raw": "E = mc^2",
+                "recognition_status": "succeeded",
+                "verification_status": "verified",
+            }
+        ]
+    })
+    assert_equal(len(doc.formulas), 1, "test_doc.formulas_count")
+    assert_equal(doc.formulas[0].recognition_status, FormulaRecognitionStatus.SUCCEEDED, "test_doc.formula_recog")
+    assert_equal(doc.formulas[0].verification_status, FormulaVerificationStatus.VERIFIED, "test_doc.formula_verif")
+
+
 if __name__ == "__main__":
     print("=" * 60)
     print("contracts.intermediate · 模型单测（候选② + 后续项D）")
@@ -213,6 +278,10 @@ if __name__ == "__main__":
     test_table_with_structure_fallback()
     test_table_old_sample_no_structure()
     test_doc_load_rejects_invalid_status()
+    test_formula_defaults_and_full()
+    test_formula_invalid_enum()
+    test_formula_old_sample_compatibility()
+    test_doc_with_formulas()
     print("-" * 60)
     print(f"结果：{_passed} 通过 / {_failed} 失败")
     print("=" * 60)

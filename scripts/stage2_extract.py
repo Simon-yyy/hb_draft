@@ -15,16 +15,22 @@ import subprocess
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from corelib.extraction_admission import evaluate_admission, load_admission, write_admission
 
-ROOT = Path(__file__).resolve().parent.parent
 SKILLS = ROOT / "skills"
 
 
 def run(cmd):
     print(f"\n$ {' '.join(str(c) for c in cmd)}", flush=True)
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{ROOT}:{existing_pp}" if existing_pp else str(ROOT)
     return subprocess.run([sys.executable] + [str(c) for c in cmd],
-                          cwd=str(ROOT)).returncode
+                          cwd=str(ROOT), env=env).returncode
 
 
 def build_extracted_md(out_dir, indicators):
@@ -114,6 +120,7 @@ def load_indicators_for_stage2(indicators_path, *, doc_id, extract_engine,
 def build_parser():
     ap = argparse.ArgumentParser(description="第②段：LLM提取 + 审核Agent② + 入库")
     ap.add_argument("out_dir", help="output/<doc_id> 目录（需已有 ocr_text.md）")
+    ap.add_argument("--doc-id", default="", help="文档ID（默认优先从intermediate.json或目录名推断）")
     ap.add_argument("--engine", choices=["llm", "regex"], default="regex",
                     help="提取引擎：llm=大模型读md / regex=正则读json(默认)")
     ap.add_argument("--no-audit", action="store_true", help="跳过提取审核Agent②")
@@ -135,7 +142,15 @@ def main(argv=None, *, run_command=run, report_builder=None):
     out_dir = args.out_dir
     ocr_md = os.path.join(out_dir, "ocr_text.md")
     inter = os.path.join(out_dir, "intermediate.json")
-    doc_id = os.path.basename(out_dir.rstrip("/\\"))
+    doc_id = (args.doc_id or "").strip()
+    if not doc_id and os.path.exists(inter):
+        try:
+            with open(inter, "r", encoding="utf-8") as f_in:
+                doc_id = (json.load(f_in).get("doc_id") or "").strip()
+        except Exception:
+            pass
+    if not doc_id:
+        doc_id = os.path.basename(out_dir.rstrip("/\\"))
     if not os.path.exists(ocr_md):
         print(f"[error] 缺 {ocr_md}，请先运行 stage1_ocr"); sys.exit(1)
 

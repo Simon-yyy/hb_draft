@@ -125,20 +125,30 @@ def _page_pass(r):
 
 
 def summarize(results):
-    """汇总各状态计数 + 低分页清单。"""
+    """汇总各状态计数 + 低分页清单。执行错误的页面不拉低内容一致性均值，作为失败页单独呈现 (V-08)。"""
     from collections import Counter
-    all_items = [it for r in results for it in r.get("items", []) if it.get("status") != "na"]
+    valid_results = [r for r in results if not r.get("error")]
+    failed_audit_pages = [r.get("page") for r in results if r.get("error")]
+
+    all_items = [it for r in valid_results for it in r.get("items", []) if it.get("status") != "na"]
     status_count = Counter(it.get("status") for it in all_items)
-    scores = [r.get("overall_consistency", 0) for r in results if isinstance(r.get("overall_consistency"), (int, float))]
+    scores = [
+        r.get("overall_consistency")
+        for r in valid_results
+        if isinstance(r.get("overall_consistency"), (int, float))
+    ]
     avg = round(sum(scores) / len(scores), 1) if scores else 0
-    low_pages = [r["page"] for r in results if not _page_pass(r)]
-    return {
+    low_pages = [r["page"] for r in valid_results if not _page_pass(r)]
+    summary_data = {
         "avg_consistency": avg,
-        "pass_pages": sum(1 for r in results if _page_pass(r)),
+        "pass_pages": sum(1 for r in valid_results if _page_pass(r)),
         "total_pages": len(results),
         "item_status": dict(status_count),
         "low_quality_pages": low_pages,
     }
+    if failed_audit_pages:
+        summary_data["failed_audit_pages"] = failed_audit_pages
+    return summary_data
 
 
 def main():
@@ -156,7 +166,11 @@ def main():
               f"通过 {s['pass_pages']}/{s['total_pages']} 页")
         if s["low_quality_pages"]:
             print(f"     低质量页：{s['low_quality_pages']}")
+            sys.exit(2)
         print(f"     -> {os.path.join(args.out_dir, 'ocr_audit.json')}")
+        sys.exit(0)
+    else:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

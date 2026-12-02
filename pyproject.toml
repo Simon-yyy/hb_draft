@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "enterprise-exam"
 version = "0.1.0"
 description = "企业标准多模态体检系统：对含图/表/文字/水印的企业标准 PDF 做规范性体检 + 指标抽取入库"
-readme = "README.md"
+readme = "docs/README.md"
 requires-python = ">=3.10"
 # 注意：paddlepaddle-gpu 不在此声明。
 # 它需从定制源单独安装（PyPI 上的 paddlepaddle-gpu 是 CPU 版占位），见 安装环境.bat：
@@ -27,7 +27,9 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["skills*", "scripts*", "contracts*", "corelib*"]
+include = ["skills", "skills.*", "scripts", "scripts.*", "contracts", "contracts.*", "corelib", "corelib.*"]
+exclude = ["scripts.archive_one_off_tools", "scripts.archive_one_off_tools.*", "scripts_archive", "scripts_archive.*"]
+namespaces = false
 
 [tool.setuptools.package-data]
 # 不打包 models/ / db/ / output/ / samples/（运行时数据，按相对路径访问）

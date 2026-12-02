@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -86,11 +87,75 @@ def _utf8_trim(s: str, max_bytes: int) -> str:
     return "doc"
 
 
-def deliver_folder_name(pdf: Path, doc_id: str | None = None) -> str:
-    """交付子目录名：短文件名沿用 PDF stem，超长则用 doc_id。"""
-    stem = pdf.stem
-    if len(stem.encode("utf-8")) <= MAX_DELIVER_NAME_BYTES:
-        return stem
+def deliver_folder_name(pdf: Path, doc_id: str | None = None, out_dir: Path | None = None) -> str:
+    """交付子目录名：优先使用解析出的【标准号 标准中文名称】，过滤机构与前缀噪音，失败时优雅回退。"""
+    raw_title = ""
+    try:
+        from scripts.export_std_catalog import (
+            extract_one,
+            _is_bad_title,
+            _title_from_name,
+            _std_code_from_name,
+        )
+        code = ""
+        name = ""
+        clean_stem = re.sub(r"-unlocked$", "", pdf.stem, flags=re.I)
+        clean_stem = re.sub(r"^[（(][^）)]+[）)]\s*", "", clean_stem)
+        file_code = _std_code_from_name(clean_stem)
+        stem_title = _title_from_name(clean_stem)
+
+        if out_dir and out_dir.is_dir():
+            data = extract_one(out_dir)
+            code = str(data.get("std_code") or "").strip()
+            name = str(data.get("std_chinesename") or "").strip()
+
+        # 企标 PDF：文件名标准号优先，禁止正文 GB/T、引用方法标准污染目录名
+        if clean_stem.upper().startswith("Q") and file_code:
+            code = file_code
+            if stem_title and not _is_bad_title(stem_title, min_cjk=1):
+                name = stem_title
+
+        # 如果正文解析的名称偏短/缺失主词，而文件名提炼的标题更完整，优先更完整名称
+        if stem_title and (not name or (len(stem_title) > len(name) and name in stem_title)):
+            name = stem_title
+
+        if name and _is_bad_title(name, min_cjk=1):
+            name = stem_title if stem_title and not _is_bad_title(stem_title, min_cjk=1) else ""
+
+        if code and name:
+            # 彻底清洗开头的各类异构/重复标准号变体（如 G-B∕T 18690.4-2023, GBT, GB/T 等）
+            clean_name = re.sub(rf"^{re.escape(code)}\s*", "", name, flags=re.I)
+            clean_name = re.sub(
+                r"^(?:[A-Za-z0-9\/\s\-—_∕＃#\(\)（）\.]*?\d{3,5}(?:\.\d+)*(?:[\-—_]\d{4})?)\s*",
+                "",
+                clean_name,
+                flags=re.I
+            ).strip(" _-—")
+            # 再剥一层企标号前缀残留
+            if file_code:
+                clean_name = re.sub(
+                    rf"^{re.escape(file_code)}\s*", "", clean_name, flags=re.I
+                ).strip(" _-—")
+            if clean_name:
+                raw_title = f"{code} {clean_name}"
+            else:
+                raw_title = f"{code} {name}"
+        elif code:
+            raw_title = code
+        elif name:
+            raw_title = name
+    except Exception:
+        pass
+
+    if not raw_title:
+        # 清洗 PDF 原文件名作为默认回退
+        raw_title = re.sub(r"-unlocked$", "", pdf.stem, flags=re.I)
+        raw_title = re.sub(r"^[（(][^）)]+[）)]\s*", "", raw_title)
+
+    cleaned = re.sub(r'[\/\\:\*\?"<>\|]+', '_', raw_title).strip()
+    cleaned = re.sub(r'\s+', ' ', cleaned)
+    if len(cleaned.encode("utf-8")) <= MAX_DELIVER_NAME_BYTES:
+        return cleaned
     d = doc_id or make_doc_id(pdf)
     return _utf8_trim(d, MAX_DELIVER_NAME_BYTES)
 
@@ -233,8 +298,17 @@ def _state_path(input_dir: Path, state_dir: Path | None = None) -> Path:
 
 
 def default_aux_root(deliver_root: Path) -> Path:
-    """交付根旁的「行标解析工作区」：放 _work / 检查点 / 清单，不污染仅含 part 的交付目录。"""
-    return deliver_root.parent / "行标解析工作区"
+    """交付根旁的辅助工作区：放 _work / 检查点 / 清单，不污染仅含 part 的交付目录。"""
+    name_str = str(deliver_root)
+    if "企标" in name_str or "qibiao" in name_str.lower():
+        aux_name = "企标解析工作区"
+    elif "国标" in name_str or "guobiao" in name_str.lower() or "gb" in name_str.lower():
+        aux_name = "国标解析工作区"
+    elif "行标" in name_str or "hangbiao" in name_str.lower():
+        aux_name = "行标解析工作区"
+    else:
+        aux_name = "标准解析工作区"
+    return deliver_root.parent / aux_name
 
 
 def resolve_output_root(
@@ -367,6 +441,274 @@ def decide_action(out_dir: Path, stage: str, *, resume: bool, force: bool,
     return "run"
 
 
+def _query_gpu_util(gpu_id: int | None) -> float | None:
+    """读单卡 utilization.gpu（百分比）；失败返回 None。"""
+    if gpu_id is None:
+        return None
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                f"--id={int(gpu_id)}",
+                "--query-gpu=utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=3,
+        )
+        line = (out or "").strip().splitlines()[0].strip()
+        return float(line)
+    except Exception:
+        return None
+
+
+def _parse_proc_stat(pid: int) -> tuple[int | None, int | None]:
+    """返回 (ppid, pgrp)。"""
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+            stat = f.read()
+        rparen = stat.rfind(")")
+        if rparen < 0:
+            return None, None
+        fields = stat[rparen + 2 :].split()
+        # state, ppid, pgrp, session, ...
+        if len(fields) < 3:
+            return None, None
+        return int(fields[1]), int(fields[2])
+    except (OSError, ValueError, IndexError):
+        return None, None
+
+
+def _list_descendant_pids(root_pid: int) -> list[int]:
+    """从 /proc 收集 root 的全部子孙 PID（不含 root）。"""
+    children_map: dict[int, list[int]] = {}
+    try:
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            ppid, _ = _parse_proc_stat(pid)
+            if ppid is None:
+                continue
+            children_map.setdefault(ppid, []).append(pid)
+    except OSError:
+        return []
+
+    out: list[int] = []
+    stack = list(children_map.get(root_pid, []))
+    seen = {root_pid}
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        out.append(pid)
+        stack.extend(children_map.get(pid, []))
+    return out
+
+
+def _list_pgrp_pids(pgid: int) -> list[int]:
+    """同一进程组内全部 PID（父死后孤儿仍保留原 pgrp，靠这个才能打到）。"""
+    if pgid <= 1:
+        return []
+    out: list[int] = []
+    try:
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            _, pgrp = _parse_proc_stat(pid)
+            if pgrp == pgid:
+                out.append(pid)
+    except OSError:
+        pass
+    return out
+
+
+def _list_pids_matching_doc(doc_id: str) -> list[int]:
+    """cmdline 含 --doc-id <doc_id> 的相关进程（parse/run_all/stage1）。"""
+    if not doc_id or len(doc_id) < 3:
+        return []
+    needle = f"--doc-id {doc_id}"
+    out: list[int] = []
+    try:
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            try:
+                raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+            except OSError:
+                continue
+            cmd = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace")
+            if needle not in cmd:
+                continue
+            if not any(k in cmd for k in ("parse.py", "run_all.py", "stage1_ocr")):
+                continue
+            out.append(pid)
+    except OSError:
+        pass
+    return out
+
+
+def _signal_pid(pid: int, sig: int) -> None:
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+    except OSError:
+        return False
+
+
+def _collect_kill_targets(root: int, doc_id: str) -> set[int]:
+    """快照：root + 子孙 + 同 pgrp + 同 doc_id 的 OCR 进程。"""
+    targets: set[int] = set()
+    if root > 1:
+        targets.add(root)
+        targets.update(_list_descendant_pids(root))
+        _, pgrp = _parse_proc_stat(root)
+        # setsid 后会话头的 pgrp 通常 == root；禁止扫 pgrp=0/1
+        if pgrp is not None and pgrp > 1:
+            targets.update(_list_pgrp_pids(pgrp))
+        if root > 1:
+            targets.update(_list_pgrp_pids(root))
+    targets.update(_list_pids_matching_doc(doc_id))
+    return {p for p in targets if p > 1}
+
+
+
+def _kill_process_tree(proc: subprocess.Popen, *, doc_id: str = "") -> None:
+    """超时/假死后杀净整树，保证 600s 语义落到 parse.py。
+
+    关键：父进程先死后子孙变成 ppid=1，不能再只靠「父子树」判断是否杀完；
+    必须在杀之前快照 PID，并按 pgrp / --doc-id 补打 SIGKILL。
+    """
+    root = int(proc.pid) if proc.pid else 0
+    # 杀前快照（之后父子关系会断）
+    targets = _collect_kill_targets(root, doc_id)
+    if not targets and root <= 0:
+        return
+
+    def _blast(sig: int, pids: set[int]) -> None:
+        if root > 0:
+            try:
+                os.killpg(root, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        for pid in list(pids):
+            _signal_pid(pid, sig)
+
+    _blast(signal.SIGTERM, targets)
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        # 刷新：同 doc / 同 pgrp 可能还有漏网
+        targets |= _collect_kill_targets(root, doc_id)
+        alive = [p for p in targets if _pid_alive(p)]
+        if not alive and (root <= 0 or proc.poll() is not None):
+            break
+        time.sleep(0.3)
+
+    targets |= _collect_kill_targets(root, doc_id)
+    _blast(signal.SIGKILL, targets)
+    try:
+        if root > 0:
+            proc.wait(timeout=5)
+    except Exception:
+        pass
+    # 最终再扫一轮同 doc_id
+    leftover = [p for p in _collect_kill_targets(root, doc_id) if _pid_alive(p)]
+    for pid in leftover:
+        _signal_pid(pid, signal.SIGKILL)
+    if leftover:
+        print(
+            f"[watchdog] 补杀残留 {len(leftover)} 个进程 doc_id={doc_id} pids={leftover}",
+            flush=True,
+        )
+
+
+def _run_subprocess_with_watchdog(
+    cmd: list[str],
+    *,
+    cwd: str,
+    env: dict,
+    preexec,
+    timeout_sec: float,
+    hang_idle_sec: float,
+    gpu_id: int | None,
+    doc_id: str,
+) -> int:
+    """跑子进程：硬超时 + GPU 近零利用率假死检测；超时/假死返回 124。"""
+    start = time.monotonic()
+    idle_accum = 0.0
+    last_tick = start
+    poll_every = 5.0
+    util_busy_threshold = 3.0  # %；低于此视为空闲
+
+    popen_kwargs: dict = {
+        "cwd": cwd,
+        "env": env,
+    }
+    if preexec is not None:
+        popen_kwargs["preexec_fn"] = preexec
+    else:
+        # 无 mem preexec 时仍建会话，便于超时杀进程组
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    reason = ""
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                # 父已退：仍清扫同 doc 残留 parse，避免「exit=1 但 GPU 孤儿还在」
+                if rc != 0:
+                    extra = [p for p in _list_pids_matching_doc(doc_id) if _pid_alive(p)]
+                    for pid in extra:
+                        _signal_pid(pid, signal.SIGKILL)
+                    if extra:
+                        print(
+                            f"[watchdog] 父进程已退出 rc={rc}，补杀同 doc 残留 {extra}",
+                            flush=True,
+                        )
+                return int(rc)
+            now = time.monotonic()
+            elapsed = now - start
+            dt = now - last_tick
+            last_tick = now
+
+            if timeout_sec > 0 and elapsed >= timeout_sec:
+                reason = f"timeout {timeout_sec:g}s"
+                break
+
+            if hang_idle_sec > 0 and gpu_id is not None:
+                util = _query_gpu_util(gpu_id)
+                if util is None or util < util_busy_threshold:
+                    idle_accum += dt
+                else:
+                    idle_accum = 0.0
+                if idle_accum >= hang_idle_sec:
+                    reason = f"hang_idle {hang_idle_sec:g}s (gpu={gpu_id} util≈{util})"
+                    break
+
+            time.sleep(poll_every)
+    except Exception as e:
+        reason = f"watchdog_error:{e}"
+
+    # 超时/假死：无论父进程是否已退出，都必须按 doc 杀净（落实 600s 上限）
+    print(f"[watchdog] 终止 {doc_id}: {reason or 'unknown'}", flush=True)
+    _kill_process_tree(proc, doc_id=doc_id)
+    return 124
+
+
+
 def run_one(
     pdf: Path,
     doc_id: str,
@@ -400,6 +742,7 @@ def run_one(
     # 开工瞬间按 OCR 服务空闲度选卡（默认开）；无服务时回退传入的 gpu_id
     pick_ids = list(gpu_ids) if gpu_ids else ([gpu_id] if gpu_id is not None else [])
     acquired_gid: int | None = None
+    selected_gid: int | None = None
     if pick_ids:
         idle_pick = (os.environ.get("OCR_HTTP_IDLE_PICK") or "1").strip().lower() not in {
             "0", "false", "no", "off",
@@ -413,6 +756,7 @@ def run_one(
             port1 = int(os.environ.get("OCR_SERVICE_PORT1") or 9101)
             port = port0 if gid % 2 == 0 else port1
             ocr_url = f"{base}:{port}"
+        selected_gid = int(gid)
         env["CUDA_VISIBLE_DEVICES"] = str(gid)
         gpu_tag = f" gpu={gid}"
         multi = _ocr_urls_for_gpus(pick_ids)
@@ -442,19 +786,80 @@ def run_one(
             _OCR_LOCAL_INFLIGHT[gid] = int(_OCR_LOCAL_INFLIGHT.get(gid, 0)) + 1
             acquired_gid = gid
     mem_gb = float(getattr(args, "worker_mem_gb", 0) or 0)
-    preexec = None
+    mem_preexec = None
     if mem_gb > 0:
         from corelib.mem_limit import preexec_address_space_limit_gb
         env["BATCH_WORKER_MEM_GB"] = str(mem_gb)
-        preexec = preexec_address_space_limit_gb(mem_gb)
+        mem_preexec = preexec_address_space_limit_gb(mem_gb)
         gpu_tag += f" mem≤{mem_gb:g}G"
+
+    def _preexec_setsid_and_mem():
+        os.setsid()
+        if mem_preexec is not None:
+            mem_preexec()
+
+    timeout_sec = float(getattr(args, "job_timeout_sec", 0) or 0)
+    hang_idle_sec = float(getattr(args, "hang_idle_sec", 0) or 0)
+    extra_retries = max(0, int(getattr(args, "job_retries", 0) or 0))
+    attempts = 1 + extra_retries
+
     print(f"\n{'=' * 60}", flush=True)
     print(f"[batch] doc_id={doc_id}  stage={stage}{gpu_tag}", flush=True)
     print(f"[batch] pdf={pdf}", flush=True)
     print(f"[batch] out={out_dir}", flush=True)
+    if timeout_sec > 0 or hang_idle_sec > 0 or extra_retries > 0:
+        print(
+            f"[batch] watchdog timeout={timeout_sec:g}s hang_idle={hang_idle_sec:g}s "
+            f"retries={extra_retries} (max_attempts={attempts})",
+            flush=True,
+        )
     print(f"{'=' * 60}", flush=True)
+
+    last_rc = 1
     try:
-        return subprocess.run(cmd, cwd=str(ROOT), env=env, preexec_fn=preexec).returncode
+        for attempt in range(1, attempts + 1):
+            if attempt > 1:
+                print(
+                    f"[batch][retry] {doc_id} 第 {attempt}/{attempts} 次尝试 "
+                    f"(上次 rc={last_rc})",
+                    flush=True,
+                )
+            use_watchdog = timeout_sec > 0 or hang_idle_sec > 0
+            if use_watchdog:
+                last_rc = _run_subprocess_with_watchdog(
+                    cmd,
+                    cwd=str(ROOT),
+                    env=env,
+                    preexec=_preexec_setsid_and_mem,
+                    timeout_sec=timeout_sec,
+                    hang_idle_sec=hang_idle_sec,
+                    gpu_id=selected_gid,
+                    doc_id=doc_id,
+                )
+            else:
+                last_rc = subprocess.run(
+                    cmd, cwd=str(ROOT), env=env, preexec_fn=_preexec_setsid_and_mem
+                ).returncode
+            if last_rc == 0:
+                return 0
+            if attempt < attempts:
+                # 半成品可能卡死残留；清关键产物强迫下轮重跑 OCR
+                for name in (
+                    "intermediate.json",
+                    "ocr_text.md",
+                    "tables.md",
+                    "compliance_report.json",
+                    "indicators.json",
+                    "extracted.md",
+                    "体检报告.md",
+                ):
+                    p = out_dir / name
+                    if p.exists():
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
+        return int(last_rc if last_rc is not None else 1)
     finally:
         if acquired_gid is not None:
             with _OCR_LOCAL_LOCK:
@@ -612,10 +1017,17 @@ def derive_processed_part_name(input_dir: Path) -> str:
     return f"已解析part_{name}"
 
 
-def resolve_deliver_part_dir(input_dir: Path, deliver_root: Path | None) -> Path | None:
-    """返回 .../已解析行标文件/已解析part_XXX ；未启用交付则 None。"""
+def resolve_deliver_part_dir(
+    input_dir: Path,
+    deliver_root: Path | None,
+    *,
+    flat: bool = False,
+) -> Path | None:
+    """返回交付父目录。flat=True 时直接用 deliver_root，不套「已解析part_*」。"""
     if deliver_root is None:
         return None
+    if flat:
+        return deliver_root
     part = derive_processed_part_name(input_dir)
     return deliver_root / part
 
@@ -648,18 +1060,163 @@ def _fast_copy_file(src: Path, dst: Path) -> bool:
     return True
 
 
+# 与行标 by_std 终态一致：仅交付 7 大 *_specified（+ meta.json）
+SPECIFIED_DELIVER_FILES = (
+    "intermediate_specified.json",
+    "ocr_text_specified.md",
+    "tables_specified.md",
+    "indicators_specified.json",
+    "extracted_specified.md",
+    "compliance_report_specified.json",
+    "体检报告_specified.md",
+)
+
+
+def ensure_specified_assets(out_dir: Path, *, force: bool = False) -> dict:
+    """在工作目录生成 7 大 *_specified（复用行标 specify 逻辑）。"""
+    repo_root = ROOT.parent  # …/std_datadraft
+    scripts_dir = repo_root / "scripts"
+    for p in (str(repo_root), str(scripts_dir)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    from organize_and_specify_all_industry_standards import specify_single_dir
+
+    return specify_single_dir(str(out_dir), force=force)
+
+
+def _write_deliver_meta(
+    dest: Path,
+    *,
+    pdf: Path,
+    out_dir: Path,
+    doc_id: str | None,
+) -> None:
+    """交付目录写精简 meta.json（对齐行标 by_std）。"""
+    folder = dest.name
+    std_no = folder.split(" ", 1)[0] if " " in folder else folder
+    title = folder.split(" ", 1)[1] if " " in folder else ""
+    meta = {
+        "std_no": std_no,
+        "title": title,
+        "doc_id": doc_id or make_doc_id(pdf),
+        "source_pdf": pdf.name,
+        "work_dir": str(out_dir),
+        "deliver_dir": str(dest),
+        "assets": list(SPECIFIED_DELIVER_FILES),
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    inter_spec = dest / "intermediate_specified.json"
+    if inter_spec.exists():
+        try:
+            data = json.loads(inter_spec.read_text(encoding="utf-8"))
+            m = data.get("meta") or {}
+            if m.get("standard_number"):
+                meta["std_no"] = m["standard_number"]
+            if m.get("title"):
+                meta["title"] = m["title"]
+        except Exception:
+            pass
+    (dest / "meta.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _enrich_qibiao_intermediate(out_dir: Path, pdf: Path) -> None:
+    """企标：用文件名标准号/中文名回写 intermediate.meta，供 *_specified 规整使用。"""
+    stem = re.sub(r"-unlocked$", "", pdf.stem, flags=re.I)
+    if not stem.upper().startswith("Q"):
+        return
+    inter_p = out_dir / "intermediate.json"
+    if not inter_p.is_file():
+        return
+    try:
+        from scripts.export_std_catalog import _std_code_from_name, _title_from_name
+    except Exception:
+        return
+    code = _std_code_from_name(stem)
+    title = _title_from_name(stem)
+    if code and title:
+        # 去掉标题里重复的标准号段
+        title = re.sub(re.escape(code), "", title, flags=re.I).strip(" _-—")
+        title = re.sub(
+            r"^Q[\w\s()（）.\-/]*?\d{4}\s*",
+            "",
+            title,
+            flags=re.I,
+        ).strip(" _-—")
+    try:
+        data = json.loads(inter_p.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    meta = data.get("meta")
+    if not isinstance(meta, dict):
+        meta = {}
+        data["meta"] = meta
+    if code:
+        meta["standard_number"] = code
+        meta["standard_type"] = "企业标准"
+    if title:
+        meta["title"] = title
+    inter_p.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
 def deliver_md_json(
     out_dir: Path,
     pdf: Path,
     target_parent: Path,
     doc_id: str | None = None,
+    *,
+    specified_only: bool = False,
 ) -> tuple[Path, list[str]]:
-    """把 out_dir 下全部 .md/.json 拷到 target_parent/<交付文件夹>/。"""
-    dest = target_parent / deliver_folder_name(pdf, doc_id)
+    """拷贝交付物到 target_parent/<交付文件夹>/。
+
+    specified_only=True：先生成 7 大 *_specified，只交付它们 + meta.json
+    （与行标 by_std 终态一致）；并清掉目标目录中非白名单旧文件。
+    """
+    dest = target_parent / deliver_folder_name(pdf, doc_id, out_dir=out_dir)
     dest.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     if not out_dir.is_dir():
         return dest, copied
+
+    if specified_only:
+        try:
+            _enrich_qibiao_intermediate(out_dir, pdf)
+            res = ensure_specified_assets(out_dir)
+            if res.get("error"):
+                print(f"[specify][warn] {out_dir.name}: {res['error']}", flush=True)
+        except Exception as e:
+            print(f"[specify][error] {out_dir.name}: {e}", flush=True)
+
+        allow = set(SPECIFIED_DELIVER_FILES) | {"meta.json"}
+        for name in SPECIFIED_DELIVER_FILES:
+            src = out_dir / name
+            if not src.is_file() or src.stat().st_size <= 0:
+                print(f"[deliver][warn] missing {name} in {out_dir}", flush=True)
+                continue
+            if _fast_copy_file(src, dest / name):
+                copied.append(name)
+            elif (dest / name).exists():
+                copied.append(name)
+        try:
+            _write_deliver_meta(dest, pdf=pdf, out_dir=out_dir, doc_id=doc_id)
+            copied.append("meta.json")
+        except Exception as e:
+            print(f"[deliver][warn] meta.json: {e}", flush=True)
+        # 清掉历史误拷的过程件
+        for p in list(dest.iterdir()):
+            if p.is_file() and p.name not in allow:
+                try:
+                    p.unlink()
+                    print(f"[deliver] removed extra: {p.name}", flush=True)
+                except OSError as e:
+                    print(f"[deliver][warn] cannot remove {p.name}: {e}", flush=True)
+        return dest, copied
+
     for p in sorted(out_dir.iterdir()):
         if p.is_file() and p.suffix.lower() in {".md", ".json"}:
             if _fast_copy_file(p, dest / p.name):
@@ -785,6 +1342,24 @@ def main():
                     help="强制重跑全部（忽略检查点与已有产物）")
     ap.add_argument("--retry-failed", action="store_true",
                     help="只重试失败/未完成项，已成功的仍跳过")
+    ap.add_argument(
+        "--job-timeout-sec",
+        type=float,
+        default=600.0,
+        help="单文档墙钟超时秒数（默认 600=10 分钟；0=关闭）。超时杀进程组并计入失败",
+    )
+    ap.add_argument(
+        "--hang-idle-sec",
+        type=float,
+        default=600.0,
+        help="假死辅助：GPU 利用率近零累计达该秒数则杀进程（默认 600；0=关闭）",
+    )
+    ap.add_argument(
+        "--job-retries",
+        type=int,
+        default=2,
+        help="首次失败后再重试次数（默认 2，即最多共 3 轮；仍失败则进失败合集并跳过）",
+    )
     ap.add_argument("--engine", choices=["paddle", "vision"], default="paddle")
     ap.add_argument("--extract-engine", choices=["llm", "regex"], default="regex")
     ap.add_argument("--stage", choices=["1", "2", "all"], default="all")
@@ -798,6 +1373,24 @@ def main():
     ap.add_argument("--deliver-root", default="",
                     help="交付根目录，如 /mnt/tra_bk/已解析行标文件；"
                          "不传时若输入在「行标文件」下则自动用同级「已解析行标文件」")
+    ap.add_argument(
+        "--deliver-flat",
+        action="store_true",
+        help="交付目录不套「已解析part_*」，标准产物直接落在 --deliver-root 下",
+    )
+    ap.add_argument(
+        "--deliver-specified-only",
+        dest="deliver_specified_only",
+        action="store_true",
+        default=None,
+        help="仅交付 7 大 *_specified + meta.json（默认：与 --deliver-flat 同时开启）",
+    )
+    ap.add_argument(
+        "--deliver-all-artifacts",
+        dest="deliver_specified_only",
+        action="store_false",
+        help="交付工作目录全部 .md/.json（旧行为，含过程件）",
+    )
     ap.add_argument("--output-root", default="",
                     help="OCR/中间产物工作根目录；默认用「行标解析工作区/_work/<已解析part_X>/」")
     ap.add_argument("--no-deliver", action="store_true",
@@ -886,7 +1479,14 @@ def main():
         deliver_root = Path(args.deliver_root)
     else:
         deliver_root = default_deliver_root(input_dir)
-    deliver_part_dir = resolve_deliver_part_dir(input_dir, deliver_root)
+    deliver_part_dir = resolve_deliver_part_dir(
+        input_dir, deliver_root, flat=bool(args.deliver_flat)
+    )
+    # 扁平企标交付默认只落 7 大 specified；显式 --deliver-all-artifacts 可关闭
+    if args.deliver_specified_only is None:
+        deliver_specified_only = bool(args.deliver_flat)
+    else:
+        deliver_specified_only = bool(args.deliver_specified_only)
     fail_part_dir = derive_fail_part_dir(deliver_part_dir) if deliver_part_dir else None
     if deliver_part_dir is not None:
         deliver_part_dir.mkdir(parents=True, exist_ok=True)
@@ -1092,7 +1692,13 @@ def main():
         if target_parent is None:
             return "", status_label
         try:
-            dest, copied = deliver_md_json(out_dir, pdf, target_parent, doc_id=doc_id)
+            dest, copied = deliver_md_json(
+                out_dir,
+                pdf,
+                target_parent,
+                doc_id=doc_id,
+                specified_only=deliver_specified_only,
+            )
             print(f"[deliver] {dest}  ({len(copied)} files: {', '.join(copied)})", flush=True)
             if fail_part_dir is not None and target_parent == deliver_part_dir:
                 for name in {pdf.stem, deliver_folder_name(pdf, doc_id)}:

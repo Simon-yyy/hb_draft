@@ -33,6 +33,40 @@ REQUIRED_CATALOG_FIELDS = (
     "ics",
     "drafter",
 )
+
+# 企标常无 CCS/ICS/起草单位：入库仅强卡标准号 + 中文名称
+REQUIRED_CATALOG_FIELDS_QIBIAO = (
+    "std_code",
+    "std_chinesename",
+)
+
+
+def _is_qibiao_catalog_row(data: dict) -> bool:
+    code = str(data.get("std_code") or "").strip()
+    if re.match(r"^Q[\s_/(\d]", code, re.I) or code.upper().startswith("Q/"):
+        return True
+    name = str(data.get("std_chinesename") or "")
+    return "企业标准" in name
+
+
+def missing_catalog_fields(data: dict) -> list[str]:
+    """返回缺失的入库字段键名。"""
+    fields = (
+        REQUIRED_CATALOG_FIELDS_QIBIAO
+        if _is_qibiao_catalog_row(data)
+        else REQUIRED_CATALOG_FIELDS
+    )
+    return [k for k in fields if not str(data.get(k) or "").strip()]
+
+
+def catalog_deliver_ok(data: dict) -> bool:
+    """国标/行标：五字段未全缺即可；企标：标准号+中文名称均需具备。"""
+    missing = missing_catalog_fields(data)
+    if _is_qibiao_catalog_row(data):
+        return len(missing) == 0
+    return len(missing) < len(REQUIRED_CATALOG_FIELDS)
+
+
 FIELD_LABELS = {
     "std_code": "标准号",
     "std_chinesename": "标准中文名称",
@@ -72,16 +106,6 @@ COLUMN_HEADERS = {
     "review_note": "复核说明",
     "create_time": "创建时间",
 }
-
-
-def missing_catalog_fields(data: dict) -> list[str]:
-    """返回缺失的入库字段键名。"""
-    return [k for k in REQUIRED_CATALOG_FIELDS if not str(data.get(k) or "").strip()]
-
-
-def catalog_deliver_ok(data: dict) -> bool:
-    """至少采集到一个字段即可入库；五字段全缺才算失败。"""
-    return len(missing_catalog_fields(data)) < len(REQUIRED_CATALOG_FIELDS)
 
 
 def format_missing_fields(missing: list[str]) -> str:
@@ -244,6 +268,11 @@ _CCS_SKIP_LINE_RE = re.compile(
 # OCR 常丢「本」：标准起草单位；或「第一法起草单位」「起草负责单位」；
 # 分隔符 ：:，,；; 可选——兼容「本文件起草单位中华人民共和国乌鲁木齐海关、…」粘连写法
 _DOC_REF = r"(?:本)?(?:文件|部分|标准|规范|规程)"
+# 起草单位标签专用：勿匹配「原标准起草单位 / 代替标准起草单位」历史叙述
+_DOC_REF_DRAFT = (
+    r"(?:本(?:文件|部分|标准|规范|规程)|"
+    r"(?<!原)(?<!代替)(?:文件|部分|标准|规范|规程))"
+)
 _DRAFTER_METHOD = r"(?:第[一二三四五六七八九十百\d]+法|方法[一二三四五六七八九十百\d]+)?"
 _DRAFTER_SEP = r"[：:，,；;]"
 # 有分隔符（允许标签与冒号间空格）；或无分隔符但标签后紧跟汉字/书名号/括号
@@ -256,18 +285,20 @@ _BARE_JOIN_UNIT = (
     r"参加单位(?:有)?"
 )
 # 裸「起草单位」不得吃进「参加/参与起草单位」：否则参加名单会进主段，
-# 再被 _union_drafter_names 按高分排到负责单位前面，破坏「先负责后参加」顺序。
 _BARE_DRAFT_UNIT = r"(?<!参加)(?<!参与)起草(?:负责)?(?:的)?单位(?:有)?"
-_EXPLICIT_MAIN_DRAFT_UNIT = r"(?:主要|负责|负贵)起草(?:负责)?(?:的)?单位(?:有)?"
+_EXPLICIT_MAIN_DRAFT_UNIT = r"(?:(?:主要|负责|负贵)?起草(?:主要|负责)?|(?:主要|负责|负贵)起草)(?:负责)?(?:的)?单位(?:有)?"
 _DRAFTER_MAIN_LABEL = (
     rf"(?:"
-    rf"{_DOC_REF}(?:的)?{_DRAFTER_METHOD}(?:的)?"
+    rf"{_DOC_REF_DRAFT}(?:的)?{_DRAFTER_METHOD}(?:的)?"
     rf"(?:"
     rf"{_EXPLICIT_MAIN_DRAFT_UNIT}|{_BARE_DRAFT_UNIT}|"
     rf"(?:主编|编制)(?:单位|部门)(?:有)?"
     rf")"
     rf"|"
-    rf"{_EXPLICIT_MAIN_DRAFT_UNIT}|{_BARE_DRAFT_UNIT}|"
+    rf"{_EXPLICIT_MAIN_DRAFT_UNIT}|"
+    # 独立裸「起草单位」：勿吃「原标准起草单位 / 本标准起草单位」中的尾缀
+    # （带前缀的由上一分支 DOC_REF_DRAFT+BARE 匹配）
+    rf"(?<![本原]标准)(?<!代替标准){_BARE_DRAFT_UNIT}|"
     rf"{_BARE_MAIN_UNIT}"
     rf")"
 )
@@ -333,6 +364,14 @@ _DRAFTER_VALUE_STOP_RE = re.compile(
     r"批准部门|批准单位|施行日期|附加说明|"
     r"解释单位|解释机构|主持机构|出版[、，]?发行|"
     r"本(?:标准|规范|文件|规程)(?:解释|主持|出版|批准|审查)|"
+    # 修订说明/组织制订句，勿当起草单位名单
+    r"本次为(?:第)?[一二三四五六七八九十\d]+次修订|"
+    r"修订后标准由下列|"
+    r"针对原标准|"
+    r"组织(?:制订|修订|制定)|"
+    # 技术要求正文/引用文献，勿吞进起草单位
+    r"暂采用|应经制造|均应经制造|每台净化装置|排放浓度的测定|"
+    r"空气和废气监测分析方法|"
     r"#{1,6}\s|"
     r"\d+(?:\.\d+)*\s*范围"
     r")"
@@ -355,7 +394,7 @@ _DRAFTER_ORPHAN_LIST_RE = re.compile(
 )
 _ORG_HINT_RE = re.compile(
     r"(有限责任公司|有限公司|股份公司|集团|研究总院|研究院|研究所|设计院|大学|学院|中心|"
-    r"总站|分院|工厂|厂|医院|委员会|检验院|检测院|监察所|推广站|管理局|总院|"
+    r"总站|监测站|检测站|中心站|分院|工厂|厂|医院|委员会|检验院|检测院|监察所|检定所|检验所|推广站|管理局|总院|"
     r"工业园|总队|支队|大队|院士工作站|工作站|"
     # 分支机构：…有限公司通号分公司 / …股份有限公司北京分行
     r"分公司|分行|办事处|营业部|代表处|分社|"
@@ -366,7 +405,8 @@ _ORG_HINT_RE = re.compile(
     r"出入境检验检疫局|出人境检验检疫局|质量技术监督局|监督局|消防局|海关|"
     # 水利/防汛等：管理司、总指挥部办公室、出版社、物资处/供应站
     r"办公室|指挥部|出版社|物资处|供应站|计量办|"
-    r"协会|学会|联合会|商会|工作室|实验室|厅|局|司)"
+    # 「实验室」仅作单位尾缀（国家重点实验室）；勿匹配「实验室分析」正文
+    r"协会|学会|联合会|商会|工作室|(?:国家)?重点实验室|实验室$|厅|局|司)"
 )
 # 「…有限公司」后的分支后缀，不可拆成独立单位（可带名单末「等/等单位」）
 _BRANCH_TAIL_RE = re.compile(
@@ -574,6 +614,28 @@ def _is_bad_title(s: str, *, min_cjk: int = 4) -> bool:
     compact = re.sub(r"[\s#\*]+", "", t)
     if not compact:
         return True
+
+    # 彻底过滤发文/发布机关全称与简称
+    AGENCY_KEYWORDS = (
+        "国家市场监督管理总局", "国家标准化管理委员会", "中国国家标准化管理委员会",
+        "国家质量监督检验检疫总局", "工业和信息化部", "农业农村部", "国家能源局",
+        "国家煤矿安全监察局", "住房和城乡建设部", "生态环境部", "卫生健康委员会"
+    )
+    for agency in AGENCY_KEYWORDS:
+        if agency in compact:
+            return True
+
+    # 彻底过滤国家/标准封面顶头前缀与套话
+    PREFIX_NOISE = (
+        "中华人民共和", "中华人民共和国", "中国国家标准", "国家标准", "中华人民共和国国家标准",
+        "中华人民共和国行业标准", "行业标准", "中华人民共和国国家职业卫生标准"
+    )
+    for pfx in PREFIX_NOISE:
+        if compact == pfx or compact.startswith(pfx + "标准") or compact.startswith(pfx + "行业"):
+            return True
+        if compact.startswith(pfx) and len(compact) <= len(pfx) + 4:
+            return True
+
     if re.fullmatch(r"[#＃]*封面及?前置信息", compact):
         return True
     if _TITLE_TEMPLATE_RE.search(compact) or _TITLE_TEMPLATE_RE.search(t):
@@ -615,7 +677,7 @@ def _is_bad_title(s: str, *, min_cjk: int = 4) -> bool:
     ) and re.search(r"\d{4}_", compact):
         return True
     if re.search(
-        r"(?:产品分类按|增加了.+|修改了.+|删除了.+|相比.+版本|本(?:文件|部分|标准)代替)",
+        r"(?:产品分类按|增加了.+|修改了.+|删除了.+|相比.+版本|本(?:文件|部分|标准)代替|技术性差异|编入正文|垂直单线|条款的页边|单线标识)",
         compact,
     ):
         return True
@@ -664,31 +726,49 @@ def _clean_title(s: str, *, min_cjk: int = 4) -> str:
 
 
 def _title_from_name(name: str) -> str:
-    """从目录名/文件名抽中文名：…_F_煤矿… / QBT 1886-2012 自行车 脚蹬 / SNT 4751-2017 进出口…
+    """从目录名/文件名抽完整纯正中文标准名。
 
-    文件名标题允许短至 1 个汉字（如「笙」「箫」）。
-    保留源文件名中的空格（如「介电滤波器 第1部分：总规范」），仅把下划线还原为空格。
-    不依赖前缀白名单：任意 2~5 字母（含 SN/T、SNT、SY/T 等）+ 编号 + 可选年份后的尾段即中文名。
+    自动剥离 (正式版)/(高清版)/(正版)/2022征求意见稿_ 等修饰前缀；
+    剥离各类标准号 (GB/T 18690.4-2023, G-B∕T, GBT 1438.2 等) 后提取完整标准中文名。
+    保留多段名称（如「地理信息 运动要素模式」）。
     """
     s = (name or "").strip()
     s = re.sub(r"\.pdf$", "", s, flags=re.I)
+    # 剥离 (正式版) / (高清版) / 2022征求意见稿_ 等修饰前缀
+    s = re.sub(r"^[（(][^）)]+[）)]\s*", "", s)
+    s = re.sub(r"^\d{4}\s*征求意见稿[_\s]*", "", s)
+    s = re.sub(r"^征求意见稿[_\s]*", "", s)
+
+    # 优先使用统一规范命名引擎解析题名
+    try:
+        from corelib.standard_naming import parse_standard_identity
+        ident = parse_standard_identity(s)
+        if ident and ident.title_zh and not _is_bad_title(ident.title_zh, min_cjk=1):
+            return _clean_title(_norm_space(ident.title_zh.replace("_", " ")), min_cjk=1)
+    except Exception:
+        pass
+
     m = re.search(r"_F_(.+)$", s)
     if m:
         return _clean_title(_norm_space(m.group(1).replace("_", " ")), min_cjk=1)
-    # 与 _STD_FROM_NAME_RE 同前缀规则，再吃掉编号/年份后的分隔符，取中文尾段
-    m = re.match(
-        r"^[A-Za-z]{2,5}(?:/?[A-Za-z])?"
-        r"[\s_\-]*"
+
+    # 切除标准号（如 GB/T 18690.4-2023、G-B∕T 18690.4-2023、GBT1438.2-2008、DLT860.71-2014 等）
+    cleaned_std = re.sub(
+        r"^(?:[A-Za-z]{2,5}[-_∕/]?T?)"
+        r"[A-Za-z∕/_—–\-\s]*"
         r"\d+(?:\.\d+)*"
         r"(?:[\-—_]\d{4})?"
-        r"[_\s\-—]+(.+)$",
+        r"[_F\s\-—]+",
+        "",
         s,
-        re.I,
-    )
-    if m:
-        tail = re.sub(r"^F_", "", m.group(1).strip(" _-—"))
-        return _clean_title(_norm_space(tail.replace("_", " ")), min_cjk=1)
-    return ""
+        flags=re.I
+    ).strip(" _-—")
+
+    if cleaned_std and cleaned_std != s:
+        return _clean_title(_norm_space(cleaned_std.replace("_", " ")), min_cjk=1)
+
+    # 保留完整名称，不做盲目空格切割
+    return _clean_title(_norm_space(s.replace("_", " ")), min_cjk=1)
 
 def _pick_cover_title(lines: list[str]) -> str:
     """从封面行选中文标准名：优先较长、且非噪声的中文行。"""
@@ -846,28 +926,84 @@ def _std_code_key(code: str) -> str:
     return re.sub(r"[\s/_—–\-]+", "", (code or "")).upper()
 
 
+def _enterprise_std_code_from_name(name: str) -> str:
+    """从企标异构文件名抽标准号。
+
+    覆盖常见落盘形态（剥离 -unlocked / _F_标题 后）：
+    - Q31_0116000996C001-2021_饰品
+    - Q_(GZ)ZTQ_41-2017_饲料原料_…
+    - Q_000000_84BY_001-2019_氨基酸粉
+    - Q/XXX 001-2019_…
+    """
+    s = re.sub(r"\.pdf$", "", (name or "").strip(), flags=re.I)
+    s = re.sub(r"-unlocked$", "", s, flags=re.I)
+    s = re.split(r"_F_", s, maxsplit=1)[0].strip(" _-—")
+    if not s.upper().startswith("Q"):
+        return ""
+    # 标准号段：从 Q 起至第一个「-YYYY / _YYYY」，其后为中文名
+    m = re.match(
+        r"^(?P<code>Q.+?(?:[\-—_]\d{4}))"
+        r"(?:_(?P<title>.+))?$",
+        s,
+        re.I,
+    )
+    if not m:
+        return ""
+    code = (m.group("code") or "").strip(" _-—")
+    code = re.sub(r"_+", " ", code)
+    code = re.sub(r"\s+", " ", code).strip()
+    return code
+
+
 def _std_code_from_name(name: str) -> str:
     """从目录名/文件名抽完整标准号（含年份）。"""
     s = re.sub(r"\.pdf$", "", (name or "").strip(), flags=re.I)
+    s = re.sub(r"-unlocked$", "", s, flags=re.I)
+
+    # 优先使用统一规范命名引擎解析标准号（支持 GB_T_21606-2008, GB 10010-1988, NB_T, Q/等）
+    try:
+        from corelib.standard_naming import parse_standard_identity
+        ident = parse_standard_identity(s)
+        if ident and ident.std_no and "UNKNOWN" not in ident.prefix and re.search(r"\d", ident.std_no):
+            return ident.std_no
+    except Exception:
+        pass
+
     s = re.split(r"_F_", s, maxsplit=1)[0].strip(" _-—")
     # 源目录偶发「HJ T341-2007」写法，等价于 HJT341 / HJ/T 341
     s = re.sub(r"^([A-Za-z]{2,5})\s+T[\s_\-]*(\d)", r"\1T\2", s, count=1)
     m = _STD_FROM_NAME_RE.match(s)
-    if not m:
-        return ""
-    pre = _normalize_std_prefix(m.group("pre") or "")
-    num = m.group("num") or ""
-    year = m.group("year") or ""
-    raw = f"{pre}{num}"
-    if year:
-        raw += f"-{year}"
-    return normalize_std_code(raw)
+    if m:
+        pre = _normalize_std_prefix(m.group("pre") or "")
+        num = m.group("num") or ""
+        year = m.group("year") or ""
+        raw = f"{pre}{num}"
+        if year:
+            raw += f"-{year}"
+        return normalize_std_code(raw)
+    # 企标：Q31_… / Q_(GZ)… / Q/… 等异构名（行标正则匹配不到）
+    ent = _enterprise_std_code_from_name(name)
+    if ent:
+        return ent
+    return ""
 
 
 def _prefer_std_code(ocr_code: str, name_code: str) -> str:
     """优先采用目录/文件名中的标准号，避免正文引用文件里的 GB/T 误入库。"""
     o = normalize_std_code(ocr_code)
-    n = normalize_std_code(name_code)
+    n_raw = (name_code or "").strip()
+    n = normalize_std_code(n_raw) if n_raw else ""
+
+    # 企标异构文件名（Q31_… / Q_(GZ)…）：正文易误抽 GB/T 1.1 或引用方法标准
+    if n_raw.upper().startswith("Q"):
+        if not o:
+            return n_raw
+        if re.match(r"^GB/?T?\s*1\.1\b", o, re.I):
+            return n_raw
+        if _std_code_key(o) != _std_code_key(n_raw):
+            return n_raw
+        return n_raw
+
     if n:
         if not o:
             return n
@@ -1554,9 +1690,34 @@ def _is_valid_org_name(name: str) -> bool:
         r"专利|发布机构不承担|请注意|"
         r"批准部门|批准单位|施行日期|附加说明|"
         r"以及经过|田间排水|规格布局|缓冲液|核酸释放|电站厂房|"
-        r"减顺序|调查点|暴雨量|出厂|编写人员|主要编写)",
+        r"减顺序|调查点|暴雨量|出厂|编写人员|主要编写|"
+        # 生态环境标准前言常见：组织制订句 / 修订说明碎片误入起草单位
+        r"组织制订|组织修订|组织制定|方法和程序|主要修订|以下几方面|"
+        r"实验室分析|现场和实验室|质量控制|"
+        # 正文技术要求/引用文献碎片误入起草单位
+        r"暂采用|应经制造|均应经|每台净化|排放浓度|的测定|分析方法|"
+        r"第四版|应符合|应当|本标准规定|监测分析方法)",
         name,
     ):
+        return False
+    # 书名号 / 引用文献不是单位
+    if "《" in name or "》" in name:
+        return False
+    # 「…出版社」仅作出版项时常见于引用，不含院/所/公司等主体则剔除
+    if re.search(r"出版社$", name) and not re.search(
+        r"(?:大学|学院|研究院|研究所|有限公司|协会|学会)", name
+    ):
+        return False
+    # 「每台…制造厂」「应经制造厂」等条款残片
+    if re.search(r"(?:每台|应经|均应).{0,20}(?:制造厂|厂家)$", name) or re.fullmatch(
+        r"[\u4e00-\u9fff]{0,20}(?:应经)?制造厂", name
+    ):
+        return False
+    # 「法规与标准司组织制订」整段；司后粘组织动词
+    if re.search(r"司(?:组织)?(?:制订|修订|制定)", name):
+        return False
+    # 「实验室」仅允许作单位尾缀（…重点实验室）
+    if "实验室" in name and not re.search(r"实验室$", name):
         return False
     # 粘进人名/正文：单位后缀后仍拖很长汉字且无第二单位特征
     if re.search(
@@ -2014,6 +2175,13 @@ def _heal_drafter_linebreak_gaps(s: str) -> str:
         return s
     t = s
     t = re.sub(r"(分)\s+(公司|行|院|处|社)", r"\1\2", t)
+    # 「…研究总院环境保护 分院」折行
+    t = re.sub(
+        r"(总院|研究院|研究所|学院)([\u4e00-\u9fff]{0,16})\s+(分院)",
+        r"\1\2\3",
+        t,
+    )
+    t = re.sub(r"(?<![、，,;；])\s+(分院)(?=[、，,。．.\s;；]|$)", r"\1", t)
     t = re.sub(r"(有限)\s+(责任\s*)?公司", r"有限\2公司", t)
     t = re.sub(r"有限责任\s+公司", "有限责任公司", t)
     t = re.sub(r"(股份)\s+有限(\s*)公司", r"股份有限公司", t)
@@ -2206,6 +2374,8 @@ def normalize_drafter(raw: str, *, org_only: bool = False) -> str:
     s = re.sub(r"等单位参加起草.*$", "", s)
     s = re.sub(r"等单位(?=[。．.\s;；]|$)", "", s)
     s = re.sub(r"(?:负责|参加|组织)起草", "、", s)
+    # 组织制订/修订句不是起草单位
+    s = re.sub(r"[、，,]?[^、，,]{0,30}组织(?:制订|修订|制定)", "", s)
     # 裸尾「起草」（「…吉林出入境检验检疫局起草」）
     s = re.sub(r"(?:负责|参加|组织)?起草\s*$", "", s)
     # 去掉开头的冒号、破折号等非单位前缀（如 ":A、B" / "：A、B"）
@@ -2427,8 +2597,17 @@ def _extract_labeled_drafter_region(blob: str) -> str:
                 rf"{_DRAFTER_MAIN_LABEL}", t
             ):
                 continue
-            if "有限公司" in t or "工业园" in t or "研究院" in t:
-                if "、" in t or t.count("有限公司") >= 2:
+            if (
+                "有限公司" in t
+                or "工业园" in t
+                or "研究院" in t
+                or "研究所" in t
+                or "监测中心" in t
+                or "监测站" in t
+                or "总站" in t
+                or "中心" in t
+            ):
+                if "、" in t or t.count("有限公司") >= 2 or t.count("中心") >= 2 or "总站" in t:
                     main_chunks.append(t)
     main = _union_drafter_names(*main_chunks) if main_chunks else ""
     join = _union_drafter_names(*join_chunks) if join_chunks else ""
@@ -2699,6 +2878,8 @@ def _fold_spaced_drafter_labels(text: str) -> str:
     t = re.sub(r"参\s*加\s*单\s*位", "参加单位", t)
     t = re.sub(r"编\s*制\s*单\s*位", "编制单位", t)
     t = re.sub(r"起\s*草\s*单\s*位", "起草单位", t)
+    t = re.sub(r"起\s*草\s*主\s*要\s*单\s*位", "主要起草单位", t)
+    t = re.sub(r"起\s*草\s*负\s*责\s*单\s*位", "负责起草单位", t)
     t = re.sub(r"起\s*草\s*人", "起草人", t)
     # OCR 折行：「负责起 草」「参加起 草」
     t = re.sub(r"负责\s*起\s*草", "负责起草", t)
@@ -3126,7 +3307,15 @@ def extract_one(doc_dir: Path) -> dict:
 
     # 统一字符规范：汉字全角保留；英文/数字/括号/连字符半角；
     # 中文名称保留源文件名中的空格（如「介电滤波器 第1部分：总规范」）
-    row["std_code"] = normalize_std_code(row.get("std_code", ""))
+    _sc = (row.get("std_code") or "").strip()
+    # 企标异构号（含信用代码段/括号企业代号）勿走国标式 normalize 压扁
+    if _sc.upper().startswith("Q") and (
+        re.search(r"[A-Za-z]\d|\d[A-Za-z]|[()（）]", _sc)
+        or _enterprise_std_code_from_name(doc_dir.name)
+    ):
+        row["std_code"] = re.sub(r"\s+", " ", to_halfwidth_ascii(_sc.replace("\u3000", " "))).strip()
+    else:
+        row["std_code"] = normalize_std_code(_sc)
     row["std_chinesename"] = normalize_catalog_title(
         _clean_title(row.get("std_chinesename", ""), min_cjk=1) or row.get("std_chinesename", "")
     )

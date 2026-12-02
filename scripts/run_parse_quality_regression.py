@@ -10,9 +10,9 @@
   - 是否触发高DPI/预处理回退/视觉兜底/人工复核
 
 用法：
-  python scripts/run_parse_quality_regression.py "问题总结/测试"            # 全量跑测试目录
+  python -m scripts.run_parse_quality_regression .archive/ocr_baseline/source
   python scripts/run_parse_quality_regression.py "xxx.pdf"                 # 单份
-  python scripts/run_parse_quality_regression.py "问题总结/测试" --inspect # 只检查已有产物不重跑
+  python -m scripts.run_parse_quality_regression .archive/ocr_baseline/source --inspect
 """
 import argparse
 import glob
@@ -23,6 +23,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from scripts.quality_cases import CASES  # noqa: E402  (fixture registry for case-aware assertions)
 from scripts.run_ocr_baseline import evaluate_case, write_artifacts  # noqa: E402  (refresh OCR baseline artifacts)
@@ -178,6 +180,139 @@ def _rows_contain(rows, expected):
     return False
 
 
+def evaluate_fidelity_gates(out_dir: str, case: dict = None) -> dict:
+    """
+    评估三类独立门禁：
+    1. 文件完整性门禁（Gate 1）：产物存在、JSON 满足 contracts
+    2. 内容保留率门禁（Gate 2）：源块到最终正文的保留率（文本/数字/表格行/条款）
+    3. PDF 核验门禁（Gate 3）：有 baseline/ground truth 时评估准确率，无基准时标记 not_evaluated
+    """
+    from contracts.intermediate import IntermediateDocument
+    from corelib.source_fidelity import (
+        build_clean_baseline,
+        extract_numbers_multiset,
+        extract_clause_numbers,
+        extract_table_rows,
+        evaluate_retention,
+    )
+
+    gates = {
+        "gate1_integrity": {"pass": False, "status": "FAIL", "errors": []},
+        "gate2_retention": {"pass": False, "status": "FAIL", "metrics": {}},
+        "gate3_pdf_verification": {"pass": False, "status": "not_evaluated", "reason": "no_ground_truth"},
+    }
+
+    inter_path = os.path.join(out_dir, "intermediate.json")
+    if not os.path.exists(inter_path):
+        gates["gate1_integrity"]["errors"].append("missing intermediate.json")
+        return gates
+
+    try:
+        with open(inter_path, "r", encoding="utf-8") as fp:
+            d = json.load(fp)
+        # 验证 contracts Schema
+        IntermediateDocument.model_validate(d)
+        gates["gate1_integrity"]["pass"] = True
+        gates["gate1_integrity"]["status"] = "PASS"
+    except Exception as e:
+        gates["gate1_integrity"]["errors"].append(f"schema validation error: {e}")
+        return gates
+
+    # 检查文本资产（优先 ocr_text_specified.md，其次 ocr_text.md）
+    txt_candidates = [
+        os.path.join(out_dir, "ocr_text_specified.md"),
+        os.path.join(out_dir, "ocr_text.md"),
+    ]
+    rendered_text = ""
+    for cand in txt_candidates:
+        if os.path.exists(cand):
+            with open(cand, "r", encoding="utf-8") as fp:
+                rendered_text = fp.read()
+            break
+
+    if not rendered_text.strip():
+        gates["gate2_retention"]["status"] = "FAIL"
+        gates["gate2_retention"]["errors"] = ["missing rendered markdown text"]
+        return gates
+
+    # Gate 2: 源块 -> 最终正文内容保留率
+    base_text, raw_row_count = build_clean_baseline(d)
+    if not base_text.strip():
+        # 如果 raw 结构内暂无 sections 文本，尝试从 pages.blocks 收集
+        blk_texts = []
+        for p in d.get("pages", []):
+            for b in p.get("blocks", []):
+                t = (b.get("text") or "").strip()
+                if t:
+                    blk_texts.append(t)
+        base_text = "\n\n".join(blk_texts)
+
+    if base_text.strip():
+        raw_nums = extract_numbers_multiset(base_text)
+        spec_nums = extract_numbers_multiset(rendered_text)
+        num_eval = evaluate_retention(raw_nums, spec_nums, "numbers", pass_threshold=0.98)
+
+        raw_clauses = extract_clause_numbers(base_text)
+        spec_clauses = extract_clause_numbers(rendered_text)
+        clause_eval = evaluate_retention(raw_clauses, spec_clauses, "clauses", pass_threshold=0.98)
+
+        # 表格行比对：仅当正文无表格提取结果时，才从 tables_specified.md 补充，消除重复累加计数 (CR-11)
+        spec_rows = extract_table_rows(rendered_text)
+        if not spec_rows:
+            tbl_path = os.path.join(out_dir, "tables_specified.md")
+            if os.path.exists(tbl_path):
+                with open(tbl_path, "r", encoding="utf-8") as fp:
+                    spec_rows.extend(extract_table_rows(fp.read()))
+
+        table_eval = evaluate_retention(raw_row_count, len(spec_rows), "table_rows", pass_threshold=1.0)
+
+        gates["gate2_retention"]["metrics"] = {
+            "numbers": num_eval,
+            "clauses": clause_eval,
+            "table_rows": table_eval,
+        }
+        statuses = [num_eval.get("status"), clause_eval.get("status"), table_eval.get("status")]
+        if any(s == "FAIL" for s in statuses):
+            g2_pass = False
+            gates["gate2_retention"]["status"] = "FAIL"
+        elif any(s in ("PASS", "WARN") for s in statuses):
+            # 至少有一项指标经过真实评估且无 FAIL (V-08)
+            g2_pass = all(s in ("PASS", "WARN", "not_evaluated") for s in statuses)
+            gates["gate2_retention"]["status"] = "PASS" if g2_pass else "FAIL"
+        else:
+            g2_pass = False
+            gates["gate2_retention"]["status"] = "not_evaluated"
+            gates["gate2_retention"]["reason"] = "no_applicable_metrics"
+        gates["gate2_retention"]["pass"] = g2_pass
+    else:
+        gates["gate2_retention"]["status"] = "not_evaluated"
+        gates["gate2_retention"]["reason"] = "no_raw_blocks_for_retention"
+
+    # Gate 3: PDF 核验门禁（当有 baseline/ground truth 时评估终态并回写）
+    if case:
+        try:
+            b_res, b_err = evaluate_case(case, out_dir=out_dir)
+            if b_err == 0 and b_res.get("conclusion") in ("ocr_ok", "ocr_borderline", "pass"):
+                gates["gate3_pdf_verification"]["pass"] = True
+                gates["gate3_pdf_verification"]["status"] = "PASS"
+                gates["gate3_pdf_verification"]["conclusion"] = b_res.get("conclusion")
+                gates["gate3_pdf_verification"]["scope"] = "historical_assertions"
+                gates["gate3_pdf_verification"].pop("reason", None)
+            else:
+                gates["gate3_pdf_verification"]["pass"] = False
+                gates["gate3_pdf_verification"]["status"] = "WARN" if b_res.get("conclusion") == "ocr_not_enough" else "FAIL"
+                gates["gate3_pdf_verification"]["errors"] = b_res.get("errors", [])
+                gates["gate3_pdf_verification"].pop("reason", None)
+        except Exception as e:
+            gates["gate3_pdf_verification"]["status"] = "not_evaluated"
+            gates["gate3_pdf_verification"]["reason"] = str(e)
+    else:
+        gates["gate3_pdf_verification"]["status"] = "not_evaluated"
+        gates["gate3_pdf_verification"]["reason"] = "no_ground_truth"
+
+    return gates
+
+
 def assert_case_requirements(case, result):
     """基于 fixture case 对单份产物做阻断式校验，返回失败信息列表（空列表=全部通过）。"""
     failures = []
@@ -252,26 +387,38 @@ def main():
             ok = run_parse(pdf, name, out_dir)
             if not ok:
                 print(f"  [fail] parse 失败: {name}")
-        r = inspect(out_dir)
-        print_summary(name, r)
-        all_results.append((name, r))
         case = _case_for_pdf(pdf)
+        r = inspect(out_dir)
+        gates = evaluate_fidelity_gates(out_dir, case)
+        r["gates"] = gates
+        print_summary(name, r)
+        print(f"  [门禁评估] Gate 1(文件完整性): {gates['gate1_integrity']['status']} | "
+              f"Gate 2(内容保留率): {gates['gate2_retention']['status']} | "
+              f"Gate 3(PDF真值核验): {gates['gate3_pdf_verification']['status']}")
+        if gates["gate1_integrity"]["status"] == "FAIL":
+            blocking_failures.append(f"{name}: Gate 1 文件完整性门禁未通过: {gates['gate1_integrity']['errors']}")
+        if gates["gate2_retention"]["status"] == "FAIL":
+            blocking_failures.append(f"{name}: Gate 2 内容保留率门禁未通过: {gates['gate2_retention'].get('metrics')}")
+
+        all_results.append((name, r))
         if case:
             blocking_failures.extend(assert_case_requirements(case, r))
             # 刷新 OCR baseline 产物，并把 baseline 自身的校验纳入阻断式结果
-            baseline, baseline_errors = evaluate_case(case)
+            baseline, baseline_errors = evaluate_case(case, out_dir=Path(out_dir))
             write_artifacts(ROOT / baseline["out_dir"], baseline)
             if baseline_errors:
                 blocking_failures.append(f"{case['doc_id']}: OCR baseline failed")
 
     # 总览
     print(f"\n{'#'*60}\n回归总览\n{'#'*60}")
-    print(f"{'PDF':<40} {'类型':<12} {'页':<5} {'表':<5} {'pass':<5} {'warn':<5} {'fail':<5} {'串行':<5} {'新字段'}")
+    print(f"{'PDF':<32} {'类型':<10} {'页':<4} {'表':<4} {'Gate1':<6} {'Gate2':<6} {'Gate3':<14} {'串行':<4}")
     for name, r in all_results:
-        print(f"{name[:38]:<40} {str(r['pdf_type']):<12} {r['page_count']:<5} "
-              f"{r['table_count']:<5} {r['tables_pass']:<5} {r['tables_warn']:<5} "
-              f"{r['tables_fail']:<5} {len(r['row_shift_tables']):<5} "
-              f"{'✓' if r['new_fields_ok'] else '✗'}")
+        g = r.get("gates", {})
+        g1 = g.get("gate1_integrity", {}).get("status", "-")
+        g2 = g.get("gate2_retention", {}).get("status", "-")
+        g3 = g.get("gate3_pdf_verification", {}).get("status", "-")
+        print(f"{name[:30]:<32} {str(r['pdf_type']):<10} {r['page_count']:<4} "
+              f"{r['table_count']:<4} {g1:<6} {g2:<6} {g3:<14} {len(r['row_shift_tables']):<4}")
 
     # 阻断式校验结果
     if blocking_failures:

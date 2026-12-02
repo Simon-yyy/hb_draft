@@ -51,12 +51,14 @@ _ORG_HINTS = ("发布", "总局", "委员会", "部", "局", "院", "中心", "�
 def _empty_meta() -> dict:
     return {
         "standard_number": "",
+        "replaced_standard_number": "",
         "title": "",
         "issuing_org": "",
         "publish_date": "",
         "implement_date": "",
         "ics": "",
         "ccs": "",
+        "sub_standards": [],
     }
 
 
@@ -327,6 +329,48 @@ def _extract_ics_ccs(lines: list[str], boxes: list | None = None) -> dict:
     return out
 
 
+def detect_sub_standard_boundaries(page_results: list) -> list[dict]:
+    """CR-14: 识别 PDF 内部多个合订/连续标准的次级封面与起始页边界。"""
+    sub_standards = []
+    if not page_results or len(page_results) < 2:
+        return sub_standards
+
+    for pr in page_results:
+        pno = pr.get("page", 0)
+        if pno <= 1:
+            continue
+        lines = dedupe_cover_lines(_page_text_lines(pr))
+        joined = "\n".join(lines)
+        # 判定是否为次级封面：明确有独立标准号，且含有国家/行业标准抬头或发布/实施
+        if pr.get("is_cover") or ("中华人民共和国" in joined and any(k in joined for k in ("国家标准", "行业标准", "发布", "实施"))):
+            if "规范性引用文件" in joined or (lines and ("附录" in lines[0] or "前言" in lines[0])):
+                continue
+            sub_sn = ""
+            for l in lines:
+                if "代替" in l:
+                    continue
+                m = _STD_NO_RE.search(l)
+                if m:
+                    sub_sn = _norm_std_no(m.group(0))
+                    break
+            if sub_sn:
+                sub_title = ""
+                for l in lines:
+                    if _STD_NO_RE.search(l) or any(k in l for k in ("ICS", "CCS", "发布", "实施", "中华人民共和国")):
+                        continue
+                    cjk = len(re.findall(r"[\u4e00-\u9fff]", l))
+                    if cjk >= 4 and len(l) <= 40:
+                        sub_title = l.strip()
+                        break
+                sub_standards.append({
+                    "standard_number": sub_sn,
+                    "title": sub_title,
+                    "start_page": pno,
+                    "reason": "secondary_cover_detected",
+                })
+    return sub_standards
+
+
 def extract_cover_from_pages(page_results: list) -> dict:
     """从逐页结果提取封面信息。
 
@@ -360,6 +404,11 @@ def extract_cover_from_pages(page_results: list) -> dict:
 
     for line in lines:
         if _TRIAL_NOISE_RE.search(line):
+            continue
+        if "代替" in line:
+            m_rep = _STD_NO_RE.search(line)
+            if m_rep and not meta.get("replaced_standard_number"):
+                meta["replaced_standard_number"] = _norm_std_no(m_rep.group(0))
             continue
         m = _STD_NO_RE.search(line)
         if m and not meta["standard_number"]:
@@ -445,6 +494,7 @@ def extract_cover_from_pages(page_results: list) -> dict:
                     meta["issuing_org"] = org
                     break
 
+    meta["sub_standards"] = detect_sub_standard_boundaries(page_results)
     return {"meta": meta, "cover_text": cover_text, "cover_page": pno}
 
 
